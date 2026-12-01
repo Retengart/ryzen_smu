@@ -148,6 +148,8 @@ int main(int argc, char **argv) {
             )
             self.assertEqual(frame.returncode, 1)
             self.assertIn("Cannot read PM table", frame.stderr)
+            self.assertIn("\x1b[?25l", frame.stdout)
+            self.assertTrue(frame.stdout.endswith("\x1b[?25h"))
             sleeping = [
                 line for line in frame.stdout.splitlines() if "Sleeping" in line
             ]

@@ -511,6 +511,7 @@ const char* get_pbo_scalar(smu_obj_t* obj) {
 static void read_monitor_sample(unsigned char *pm_buf) {
     smu_return_val status = smu_read_pm_table(&obj, pm_buf, obj.pm_table_size);
     if (status != SMU_Return_OK) {
+        fputs("\e[?25h", stdout);
         fprintf(stderr, "Cannot read PM table: %s\n", smu_return_to_str(status));
         free(pm_buf);
         exit(EXIT_FAILURE);
