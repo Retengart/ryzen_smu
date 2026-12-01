@@ -25,7 +25,7 @@
 
 MODULE_AUTHOR("Leonardo Gates <leogatesx9r@protonmail.com>");
 MODULE_DESCRIPTION("AMD Ryzen SMU Command Driver");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.2.1");
 MODULE_LICENSE("GPL");
 
 #define MSEC_TO_NSEC(x)                    (x * 1000000)
@@ -454,21 +454,13 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
         goto _CONTINUE_SETUP;
     }
 
-    // Check that PM table options are supported before adding it to the attr list.
-    // Some SMUs refuse a transfer issued before the DRAM base query (0xFD); for
-    // those the transfer is left to the read below, which queries the base first,
-    // and that read is the capability test. The version query is accepted before
-    // the base on the part this covers, so it keeps its place.
-    ret = smu_pm_table_base_first() ? SMU_Return_OK
-                                    : smu_transfer_table_to_dram(g_driver.device);
-    if (ret == SMU_Return_OK) {
-        ret = smu_get_pm_table_version(g_driver.device, &g_driver.pm_table_version);
-        if (ret != SMU_Return_OK && ret != SMU_Return_Unsupported) {
-            pr_err("Unable to resolve which PM table version the system uses -- disabling "
-                "feature (%d)", ret);
-            goto _CONTINUE_SETUP;
-        }
-
+    // Probe PM table support cleanly in base-first order:
+    // Query version (if supported) first, then let smu_read_pm_table() fetch the DRAM
+    // base address and perform a single TransferTableSmu2Dram. Issuing an extra
+    // transfer before the DRAM base query triggers 0xFD (CmdRejectedPrereq) on Zen 5
+    // (Granite Ridge, Shimada Peak) either due to base-first ordering or transfer cooldown.
+    ret = smu_get_pm_table_version(g_driver.device, &g_driver.pm_table_version);
+    if (ret == SMU_Return_OK || ret == SMU_Return_Unsupported) {
         g_driver.pm_table = kzalloc(PM_TABLE_MAX_SIZE, GFP_KERNEL);
         if (g_driver.pm_table == NULL) {
             pr_err("Unable to allocate kernel buffer for PM table mapping -- disabling PM table "
@@ -476,7 +468,7 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
             goto _CONTINUE_SETUP;
         }
 
-        // Perform an initial fill of the data for when the device is queued, saving time
+        // Perform an initial fill of the data (queries DRAM base + single transfer).
         pr_debug("Probing the PM table for state changes");
         ret = smu_read_pm_table(dev, g_driver.pm_table, &g_driver.pm_table_read_size);
         if (ret == SMU_Return_OK) {
@@ -486,8 +478,18 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
             // version attributes follow it only if that file was created.
             dev_battr_pm_table.size = g_driver.pm_table_read_size;
         }
-        else
+        else if (ret == SMU_Return_Unsupported) {
+            pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);
+            kfree(g_driver.pm_table);
+            g_driver.pm_table = NULL;
+            g_driver.pm_table_version = 0;
+        }
+        else {
             pr_err("Failed to probe the PM table -- disabling feature (%d)", ret);
+            kfree(g_driver.pm_table);
+            g_driver.pm_table = NULL;
+            g_driver.pm_table_version = 0;
+        }
     }
     else {
         pr_debug("Notice: PM tables are not supported for the current platform (%d)", ret);

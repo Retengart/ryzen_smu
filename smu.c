@@ -242,14 +242,15 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
     // The RSP register is still 0, the SMU is still processing the request or
     // has frozen. Either way the command has timed out so indicate as such.
     if (!tmp) {
-      pr_warn("SMU Service Request Failed: Timeout on command (0x%x) after %d "
-              "attempts.\n",
-              op, smu_timeout_attempts);
+      pr_warn_ratelimited(
+          "SMU Service Request Failed: Timeout on command (0x%x) after %d "
+          "attempts.\n",
+          op, smu_timeout_attempts);
 
       return SMU_Return_CommandTimeout;
     }
 
-    pr_warn("SMU Service Request Failed: Response %Xh was unexpected.\n", tmp);
+    pr_debug("SMU Service Request Failed: Response %Xh was unexpected.\n", tmp);
     return tmp;
   }
 
@@ -1415,25 +1416,23 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
     g_smu.pm_jiffies = jiffies;
 
     ret = smu_transfer_table_to_dram(dev);
-    // Shimada Peak: the first transfer after boot can be refused with 0xFD
-    // (prerequisite unmet) and accepted a moment later (seen once at 111 s of
-    // uptime, accepted 230 ms later). Retry once, and only until the first
-    // transfer of this load has succeeded; a persistent refusal is an error.
-    if (ret == SMU_Return_CmdRejectedPrereq && !g_smu.pm_transfer_ok &&
-        g_smu.codename == CODENAME_SHIMADAPEAK) {
-      // The first transfer after boot can be refused with 0xFD and accepted a
-      // moment later (seen once, accepted 250 ms on); allow it one second.
+    // Zen 4/5 SMUs (e.g. Granite Ridge on module reload, Shimada Peak after boot)
+    // can transiently refuse TransferTableSmu2Dram with 0xFD (CmdRejectedPrereq)
+    // while settling or within a transfer cooldown window. Retry with short backoff
+    // before failing.
+    if (ret == SMU_Return_CmdRejectedPrereq) {
+      static const unsigned int backoff_ms[] = { 25, 100, 250, 250 };
       int tries = 0;
 
       do {
-        msleep(250);
+        msleep(backoff_ms[tries]);
         ret = smu_transfer_table_to_dram(dev);
         tries++;
       } while (ret == SMU_Return_CmdRejectedPrereq && tries < 4);
-      if (ret == SMU_Return_OK)
+      if (ret == SMU_Return_OK && !g_smu.pm_transfer_ok)
         pr_info("PM table transfer refused (0xFD), accepted after %d retr%s\n",
                 tries, tries == 1 ? "y" : "ies");
-      else
+      else if (ret != SMU_Return_OK)
         pr_warn_ratelimited("PM table transfer refused (0x%X), %d retries\n",
                             ret, tries);
     }
