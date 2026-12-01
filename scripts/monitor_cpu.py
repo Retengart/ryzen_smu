@@ -5,12 +5,14 @@ import sys
 import struct
 from time import sleep
 from pm_table import read_pm_snapshot
+from transaction import transact
+from processor import read_codename
 
 # Hack to import local cpuid.py without installing it
 sys.path.append(os.path.abspath("."))
 import cpuid
 
-_cpuid   = cpuid.CPUID()
+_cpuid = None
 
 FS_PATH  = '/sys/kernel/ryzen_smu_drv/'
 SMN_PATH = FS_PATH + 'smn'
@@ -57,18 +59,10 @@ def write_file192(file, v1, v2, v3, v4, v5, v6):
 
     return result == 24
 
-def read_file_str(file, expectedLen = 9):
-    with open(file, "r") as fp:
-        result = fp.read(expectedLen)
-        fp.close()
-    
-    if len(result) != expectedLen:
-        print("Read file ({0}) failed with {1}".format(file, len(result)))
-        return False
-    
-    return result
-
 def read_smn_addr(addr):
+    result = transact(3, addr, [0] * 6)
+    if result is not None:
+        return result[0]
     if write_file32(SMN_PATH, addr) == False:
         print("Failed to read SMN address: {:08X}".format(addr))
         return 0
@@ -92,28 +86,6 @@ def read_double(buffer, offset):
 
 def read_int(buffer, offset):
     return struct.unpack("@I", buffer[offset:(offset + 4)])[0]
-
-def getCodeName():
-    codenames = [
-        "Unspecified",
-        "Colfax",
-        "Renoir",
-        "Picasso",
-        "Matisse",
-        "Threadripper",
-        "Castle Peak",
-        "Raven Ridge",
-        "Raven Ridge 2",
-        "Summit Ridge",
-        "Pinnacle Ridge"
-
-    ]
-    args = read_file_str(CN_PATH, 2)
-
-    if args != False and int(args) != 0:
-        return codenames[int(args)]
-
-    return False
 
 def getCCDCount():
     ccdCount = 0
@@ -199,7 +171,7 @@ def getCoreVoltage(pm, cores):
     return read_float(pm, 0x02C), peakV, avgV
 
 def parse_pm_table():
-    codename = getCodeName()
+    codename = read_codename(CN_PATH)
     ccds     = getCCDCount()
     cores    = getCoreCount()
     model    = getCpuModel()
@@ -312,6 +284,8 @@ def main():
         print("The driver doesn't seem to be loaded.")
         return
 
+    global _cpuid
+    _cpuid = cpuid.CPUID()
     if pm_table_supported():
         if read_file32(PMT_PATH) != 0x240903:
             print("WARNING: PM Table version is unsupported. Press any key to continue anyway. Output may be wrong.")
@@ -320,4 +294,5 @@ def main():
     else:
         print("PM Table: Unsupported")
 
-main()
+if __name__ == "__main__":
+    main()

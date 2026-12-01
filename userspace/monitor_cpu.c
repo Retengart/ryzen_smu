@@ -18,6 +18,8 @@
 
 #define _GNU_SOURCE
 
+#include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <sched.h>
 #include <ctype.h>
@@ -506,16 +508,24 @@ const char* get_pbo_scalar(smu_obj_t* obj) {
     return buf;
 }
 
+static void read_monitor_sample(unsigned char *pm_buf) {
+    smu_return_val status = smu_read_pm_table(&obj, pm_buf, obj.pm_table_size);
+    if (status != SMU_Return_OK) {
+        fprintf(stderr, "Cannot read PM table: %s\n", smu_return_to_str(status));
+        free(pm_buf);
+        exit(EXIT_FAILURE);
+    }
+}
+
 // Zen 5 Granite Ridge PM monitor. The field mapping for pm table version
 // 0x620205 was verified on a Ryzen 9 9950X; see the struct definition for
 // per-field status. Values for some cores may read stale while those
 // cores are sleeping.
-void start_pm_monitor_zen5() {
+static void start_pm_monitor_zen5(unsigned char *pm_buf) {
     float peak_core_frequency = 0, peak_temp = 0, core_power_sum = 0;
     const char* name;
     unsigned int cores, ccds, ccxs, cores_per_ccx, i;
     ppm_table_0x620205 pmt;
-    unsigned char *pm_buf;
 
     name = get_processor_name();
     get_processor_topology(&ccds, &ccxs, &cores_per_ccx, &cores);
@@ -523,18 +533,16 @@ void start_pm_monitor_zen5() {
     if (cores > 16)
         cores = 16;
 
-    pm_buf = calloc(obj.pm_table_size, sizeof(unsigned char));
     pmt = (ppm_table_0x620205)pm_buf;
 
     while(1) {
-        if (smu_read_pm_table(&obj, pm_buf, obj.pm_table_size) != SMU_Return_OK)
-            continue;
+        read_monitor_sample(pm_buf);
 
         fprintf(stdout, "\e[1;1H\e[2J");
 
         fprintf(stdout, "╭────────────────────────────────────────────────┬─────────────────────────────────────────────────╮\n");
-        print_line("CPU Model", name);
-        print_line("Processor Code Name", smu_codename_to_str(&obj));
+        print_line("CPU Model", "%s", name);
+        print_line("Processor Code Name", "%s", smu_codename_to_str(&obj));
         // get_processor_topology() reads CCD fuses that are family-specific;
         // they resolve to 0 on Zen 5, so only show the breakdown when valid.
         if (ccds)
@@ -607,8 +615,20 @@ void start_pm_monitor(int force) {
         exit(0);
     }
 
+    size_t minimum = obj.pm_table_version == PM_TABLE_ZEN5_VERSION
+        ? sizeof(pm_table_0x620205) : sizeof(pm_table_0x240903);
+    if (obj.pm_table_size < minimum) {
+        fprintf(stderr, "PM table too small for this layout.\n");
+        exit(EXIT_FAILURE);
+    }
+    pm_buf = calloc(1, obj.pm_table_size);
+    if (!pm_buf) {
+        perror("Cannot allocate PM table");
+        exit(EXIT_FAILURE);
+    }
+
     if (obj.pm_table_version == PM_TABLE_ZEN5_VERSION) {
-        start_pm_monitor_zen5();
+        start_pm_monitor_zen5(pm_buf);
         return;
     }
 
@@ -620,8 +640,14 @@ void start_pm_monitor(int force) {
 
     get_processor_topology(&ccds, &ccxs, &cores_per_ccx, &cores);
 
-    pm_buf = calloc(obj.pm_table_size, sizeof(unsigned char));
     pmt = (ppm_table_0x240903)pm_buf;
+    size_t slots = sizeof(pmt->CORE_FREQ) / sizeof(pmt->CORE_FREQ[0]);
+    if (cores > slots)
+        cores = slots;
+    if (!cores) {
+        fprintf(stderr, "Cannot determine core count.\n");
+        exit(EXIT_FAILURE);
+    }
 
     switch (obj.smu_if_version) {
         case IF_VERSION_9:
@@ -645,18 +671,17 @@ void start_pm_monitor(int force) {
     }
 
     while(1) {
-        if (smu_read_pm_table(&obj, pm_buf, obj.pm_table_size) != SMU_Return_OK)
-            continue;
+        read_monitor_sample(pm_buf);
 
         fprintf(stdout, "\e[1;1H\e[2J");
 
         fprintf(stdout, "╭────────────────────────────────────────────────┬─────────────────────────────────────────────────╮\n");
-        print_line("CPU Model", name);
-        print_line("Processor Code Name", codename);
+        print_line("CPU Model", "%s", name);
+        print_line("Processor Code Name", "%s", codename);
         print_line("Core Configuration", "%d (%d-%d-%d)", cores, ccds, ccxs, cores_per_ccx);
         if (max_freq)
             print_line("Maximum Frequency", "%d MHz", max_freq);
-        print_line("Overdrive Scalar", scalar);
+        print_line("Overdrive Scalar", "%s", scalar ? scalar : "unknown");
         print_line("SMU FW Version", "v%s", smu_fw_ver);
         print_line("MP1 IF Version", "v%d", if_ver);
         fprintf(stdout, "╰────────────────────────────────────────────────┴─────────────────────────────────────────────────╯\n");
@@ -677,25 +702,27 @@ void start_pm_monitor(int force) {
             total_usage += pmt->CORE_C0[i];
             total_core_C6 += pmt->CORE_CC6[i];
 
+            char voltage[24] = "  --";
             // "Real core frequency" -- excluding gating
             if (pmt->CORE_FREQ[i] != 0.f) {
                 core_sleep_time = pmt->CORE_CC6[i] / 100.f;
                 core_voltage = ((1.0 - core_sleep_time) * average_voltage) + (0.2 * core_sleep_time);
                 total_core_voltage += core_voltage;
+                snprintf(voltage, sizeof(voltage), "%4.3f", core_voltage);
             }
 
             // AMD denotes a sleeping core as having spent less than 6% of the time in C0.
             // Source: Ryzen Master
             if (pmt->CORE_C0[i] >= 6.f) {
                 core_print_line(i,
-                    "%4.f MHz | %4.3f W | %1.3f V | %5.2f C | C0: %5.1f %% | C1: %5.1f %% | C6: %5.1f %%",
-                    core_frequency, pmt->CORE_POWER[i], core_voltage, pmt->CORE_TEMP[i],
+                    "%4.f MHz | %4.3f W | %s V | %5.2f C | C0: %5.1f %% | C1: %5.1f %% | C6: %5.1f %%",
+                    core_frequency, pmt->CORE_POWER[i], voltage, pmt->CORE_TEMP[i],
                     pmt->CORE_C0[i], pmt->CORE_CC1[i], pmt->CORE_CC6[i]);
             }
             else
                 core_print_line(i,
-                    "Sleeping | %4.3f W | %1.3f V | %5.2f C | C0: %5.1f %% | C1: %5.1f %% | C6: %5.1f %%",
-                    pmt->CORE_POWER[i], core_voltage, pmt->CORE_TEMP[i], pmt->CORE_C0[i],
+                    "Sleeping | %4.3f W | %s V | %5.2f C | C0: %5.1f %% | C1: %5.1f %% | C6: %5.1f %%",
+                    pmt->CORE_POWER[i], voltage, pmt->CORE_TEMP[i], pmt->CORE_C0[i],
                     pmt->CORE_CC1[i], pmt->CORE_CC6[i]);
         }
         fprintf(stdout, "╰─────────┴────────────────┴─────────┴─────────┴─────────┴─────────────┴─────────────┴─────────────╯\n");
@@ -779,37 +806,41 @@ void show_help(char* program) {
     );
 }
 
-void parse_args(int argc, char** argv) {
-    int c = 0, force, core;
-
-    core = 0;
-    force = 0;
-
-    while ((c = getopt(argc, argv, "vmfuh:")) != -1) {
+void parse_args(int argc, char** argv, int* force, int* timings) {
+    int c;
+    while ((c = getopt(argc, argv, "vmfhu:")) != -1) {
         switch (c) {
             case 'v':
                 print_version();
-                exit(0);
-            case 'm':
-                print_memory_timings();
-                exit(0);
-            case 'f':
-                force = 1;
-                break;
-            case 'u':
-                // TODO
-                break;
+                exit(EXIT_SUCCESS);
             case 'h':
                 show_help(argv[0]);
-                exit(0);
-            case '?':
-                exit(0);
-            default:
+                exit(EXIT_SUCCESS);
+            case 'm':
+                *timings = 1;
                 break;
+            case 'f':
+                *force = 1;
+                break;
+            case 'u': {
+                char* end;
+                errno = 0;
+                long seconds = strtol(optarg, &end, 10);
+                if (errno || end == optarg || *end || seconds < 1 || seconds > INT_MAX) {
+                    fprintf(stderr, "Invalid update interval: %s\n", optarg);
+                    exit(EXIT_FAILURE);
+                }
+                update_time_s = (int)seconds;
+                break;
+            }
+            default:
+                exit(EXIT_FAILURE);
         }
     }
-
-    start_pm_monitor(force);
+    if (optind < argc) {
+        fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+        exit(EXIT_FAILURE);
+    }
 }
 
 void signal_interrupt(int sig) {
@@ -828,39 +859,28 @@ void signal_interrupt(int sig) {
 // Checks if the program has the required permissions for the driver.
 // If it doesn't, it attempts to re-execute the program using `sudo`.
 // If the sudo executable cannot be located, it will bail with an error message.
-int elevate_if_necessary(int argc, char** argv) {
-    static const char* access_paths[] = { "/bin", "/sbin", "/usr/bin", "/usr/sbin" };
-
-    char buf[1024], cmd[1024];
-    int euid, found, i;
-
+static void elevate_if_necessary(int argc, char** argv) {
     if (geteuid() == 0)
-        return 1;
+        return;
 
-    found = 0;
-    for (i = 0; i < sizeof(access_paths) / sizeof(access_paths[0]); i++) {
-        sprintf(buf, "%s/sudo", access_paths[i]);
-
-        if (!access(buf, F_OK)) {
-            found = 1;
-            break;
-        }
+    char* path = realpath("/proc/self/exe", NULL);
+    char** args = calloc((size_t)argc + 4, sizeof(*args));
+    if (!args || !path) {
+        perror("Cannot prepare sudo arguments");
+        exit(EXIT_FAILURE);
     }
+    args[0] = "sudo";
+    args[1] = "-S";
+    args[2] = "--";
+    args[3] = path;
+    for (int i = 1; i < argc; ++i)
+        args[i + 3] = argv[i];
 
-    sprintf(cmd, "%s -S ", buf);
-    if (!found || !readlink("/proc/self/exe", buf, sizeof(buf))) {
-        fprintf(stderr, "Program must be run as root.\n");
-        exit(-2);
-    }
-
-    strcat(cmd, buf);
-    for (i = 1; i < argc; i++) {
-        sprintf(buf, " %s", argv[i]);
-        strcat(cmd, buf);
-    }
-
-    system(cmd);
-    return 0;
+    execv("/usr/bin/sudo", args);
+    if (errno == ENOENT)
+        execv("/bin/sudo", args);
+    perror("Failed to execute sudo");
+    exit(EXIT_FAILURE);
 }
 
 int main(int argc, char** argv) {
@@ -873,8 +893,9 @@ int main(int argc, char** argv) {
         exit(-1);
     }
 
-    if (!elevate_if_necessary(argc, argv))
-        exit(0);
+    int force = 0, timings = 0;
+    parse_args(argc, argv, &force, &timings);
+    elevate_if_necessary(argc, argv);
 
     ret = smu_init(&obj);
     if (ret != SMU_Return_OK) {
@@ -882,7 +903,10 @@ int main(int argc, char** argv) {
         exit(-2);
     }
 
-    parse_args(argc, argv);
+    if (timings)
+        print_memory_timings();
+    else
+        start_pm_monitor(force);
 
     return 0;
 }

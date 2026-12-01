@@ -18,8 +18,12 @@
 #include <linux/seq_file.h>
 #include <uapi/linux/stat.h>
 #include <linux/version.h>
+#include <linux/compat.h>
+#include <linux/miscdevice.h>
+#include <linux/uaccess.h>
 
 #include "smu.h"
+#include "ryzen_smu_ioctl.h"
 
 #ifndef KBUILD_MODNAME
     #define KBUILD_MODNAME "ryzen_smu"
@@ -79,7 +83,7 @@ static struct ryzen_smu_data {
     smu_req_args_t          smu_args;
     u32                     smu_rsp;
 
-    u32                     smn_result;
+    atomic64_t              smn_result;
 
     u8*                     pm_table;
     u32                     pm_table_version;
@@ -94,7 +98,7 @@ static struct ryzen_smu_data {
     .smu_args             = { .args = { 0, 0, 0, 0, 0, 0 } },
     .smu_rsp              = SMU_Return_OK,
 
-    .smn_result           = 0,
+    .smn_result           = ATOMIC64_INIT(0),
 
     .pm_table             = NULL,
     .pm_table_version     = 0,
@@ -104,6 +108,88 @@ static struct ryzen_smu_data {
 
 /* SMU Command Parameters. */
 uint smu_timeout_attempts = 8192;
+
+/* Serialize transactions with device removal. The mailbox and SMN primitives
+ * also serialize the underlying hardware access with existing sysfs users. */
+static DEFINE_MUTEX(transaction_mutex);
+static unsigned long transaction_generation;
+static bool transaction_ready;
+
+static int transaction_open(struct inode *inode, struct file *file) {
+    int ret = 0;
+    mutex_lock(&transaction_mutex);
+    if (transaction_ready)
+        file->private_data = (void *)transaction_generation;
+    else
+        ret = -ENODEV;
+    mutex_unlock(&transaction_mutex);
+    return ret;
+}
+
+static long transaction_ioctl(struct file *file, unsigned int command, unsigned long arg) {
+    struct ryzen_smu_transaction tx;
+    smu_req_args_t args;
+    void __user *user = (void __user *)arg;
+    int ret = 0;
+
+    if (command != RYZEN_SMU_TRANSACTION)
+        return -ENOTTY;
+    if (!(file->f_mode & FMODE_WRITE))
+        return -EBADF;
+    if (copy_from_user(&tx, user, sizeof(tx)))
+        return -EFAULT;
+    mutex_lock(&transaction_mutex);
+    if (!transaction_ready || (unsigned long)file->private_data != transaction_generation) {
+        ret = -ENODEV;
+        goto out;
+    }
+    switch (tx.kind) {
+    case RYZEN_SMU_RSMU:
+    case RYZEN_SMU_MP1:
+    case RYZEN_SMU_HSMP:
+        memcpy(args.args, tx.args, sizeof(args.args));
+        tx.status = smu_send_command(g_driver.device, tx.selector, &args, tx.kind);
+        if (tx.status == SMU_Return_OK)
+            memcpy(tx.args, args.args, sizeof(tx.args));
+        break;
+    case RYZEN_SMU_SMN_READ:
+        tx.status = smu_read_address(g_driver.device, tx.selector, &tx.args[0]);
+        break;
+    case RYZEN_SMU_SMN_WRITE:
+        tx.status = smu_write_address(g_driver.device, tx.selector, tx.args[0]);
+        break;
+    default:
+        ret = -EINVAL;
+        break;
+    }
+out:
+    mutex_unlock(&transaction_mutex);
+    if (!ret && copy_to_user(user, &tx, sizeof(tx)))
+        ret = -EFAULT;
+    return ret;
+}
+
+#ifdef CONFIG_COMPAT
+static long transaction_compat_ioctl(struct file *file, unsigned int command, unsigned long arg) {
+    return transaction_ioctl(file, command, (unsigned long)compat_ptr(arg));
+}
+#endif
+
+static const struct file_operations transaction_fops = {
+    .owner = THIS_MODULE,
+    .open = transaction_open,
+    .unlocked_ioctl = transaction_ioctl,
+#ifdef CONFIG_COMPAT
+    .compat_ioctl = transaction_compat_ioctl,
+#endif
+};
+
+static struct miscdevice transaction_device = {
+    .minor = MISC_DYNAMIC_MINOR,
+    .name = "ryzen_smu",
+    .fops = &transaction_fops,
+    .mode = 0600,
+};
 
 static ssize_t attr_store_null(struct kobject *kobj, struct kobj_attribute *attr, const char *buff, size_t count) {
     return 0;
@@ -311,40 +397,36 @@ static ssize_t smu_args_store(struct kobject *kobj, struct kobj_attribute *attr,
 }
 
 static ssize_t smn_show(struct kobject *kobj, struct kobj_attribute *attr, char *buff) {
-    ssize_t sz = sizeof(g_driver.smn_result);
+    s64 result = atomic64_read(&g_driver.smn_result);
+    u32 value;
 
-    memcpy(buff, &g_driver.smn_result, sz);
-    return sz;
+    if (result < 0)
+        return result;
+    value = result;
+    memcpy(buff, &value, sizeof(value));
+    return sizeof(value);
 }
 
 static ssize_t smn_store(struct kobject *kobj, struct kobj_attribute *attr, const char *buff,
 size_t count) {
     u32 address, value;
+    enum smu_return_val status;
 
-    switch (count) {
-        case sizeof(u32):
-            // One word written means we read this address at buff[0]
-            address = *(u32*)buff;
-
-            if (smu_read_address(g_driver.device, address, &g_driver.smn_result) != SMU_Return_OK)
-                pr_debug("Failed to read SMN address 0x%x\n", address);
-            break;
-        case (sizeof(u32) * 2):
-            // Two words written means we write the second word to the address of the first word
-            address = *(u32*)buff;
-            value = *(u32*)(buff + sizeof(u32));
-
-            if (smu_write_address(g_driver.device, address, value) != SMU_Return_OK) {
-                pr_debug("Failed to write SMN address 0x%x with value 0x%x\n", address, value);
-                g_driver.smn_result = SMU_Return_PCIFailed;
-            }
-            else
-                g_driver.smn_result = SMU_Return_OK;
-            break;
-        default:
-            return 0;
+    if (count != sizeof(address) && count != sizeof(address) + sizeof(value))
+        return -EINVAL;
+    memcpy(&address, buff, sizeof(address));
+    if (count == sizeof(address)) {
+        status = smu_read_address(g_driver.device, address, &value);
+    } else {
+        memcpy(&value, buff + sizeof(address), sizeof(value));
+        status = smu_write_address(g_driver.device, address, value);
+        value = status;
     }
-
+    if (status != SMU_Return_OK) {
+        atomic64_set(&g_driver.smn_result, -EIO);
+        return -EIO;
+    }
+    atomic64_set(&g_driver.smn_result, value);
     return count;
 }
 
@@ -437,12 +519,6 @@ static int ryzen_smu_probe(struct pci_dev *dev, const struct pci_device_id *id) 
     drv_attrs[MAX_ATTRS_LEN - 2] = NULL;
 
     pr_info("loading version: %s", THIS_MODULE->version);
-
-    // Clamp values.
-    if (smu_timeout_attempts > SMU_RETRIES_MAX)
-        smu_timeout_attempts = SMU_RETRIES_MAX;
-    if (smu_timeout_attempts < SMU_RETRIES_MIN)
-        smu_timeout_attempts = SMU_RETRIES_MIN;
 
     // Detect processor class & figure out MP1/RSMU support.
     if (smu_init(g_driver.device) != 0) {
@@ -554,8 +630,24 @@ _CONTINUE_SETUP:
         goto FAIL;
     }
 
-    return 0;
+    mutex_lock(&transaction_mutex);
+    transaction_generation++;
+    transaction_ready = true;
+    mutex_unlock(&transaction_mutex);
+    err = misc_register(&transaction_device);
+    if (!err)
+        return 0;
 
+    mutex_lock(&transaction_mutex);
+    transaction_ready = false;
+    mutex_unlock(&transaction_mutex);
+    sysfs_remove_group(g_driver.drv_kobj, &drv_attr_group);
+    if (g_driver.pm_table_file) {
+        sysfs_remove_bin_file(g_driver.drv_kobj, &dev_battr_pm_table);
+        g_driver.pm_table_file = false;
+    }
+    kobject_put(g_driver.drv_kobj);
+    g_driver.drv_kobj = NULL;
 FAIL:
     if (g_driver.pm_table) {
         kfree(g_driver.pm_table);
@@ -568,6 +660,10 @@ FAIL:
 }
 
 static void ryzen_smu_remove(struct pci_dev *dev) {
+    mutex_lock(&transaction_mutex);
+    transaction_ready = false;
+    mutex_unlock(&transaction_mutex);
+    misc_deregister(&transaction_device);
     // Free allocated resources as well as the SMU
     if (g_driver.pm_table_file) {
         sysfs_remove_bin_file(g_driver.drv_kobj, &dev_battr_pm_table);
@@ -638,5 +734,19 @@ static void ryzen_smu_driver_exit(void) {
 module_init(ryzen_smu_driver_init);
 module_exit(ryzen_smu_driver_exit);
 
-module_param(smu_timeout_attempts, uint, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH);
+static int set_timeout_attempts(const char *value, const struct kernel_param *param) {
+    unsigned int attempts;
+    int err = kstrtouint(value, 0, &attempts);
+    if (err)
+        return err;
+    WRITE_ONCE(*(unsigned int *)param->arg, clamp(attempts, (unsigned int)SMU_RETRIES_MIN,
+                                                (unsigned int)SMU_RETRIES_MAX));
+    return 0;
+}
+
+static const struct kernel_param_ops timeout_ops = {
+    .set = set_timeout_attempts,
+    .get = param_get_uint,
+};
+module_param_cb(smu_timeout_attempts, &timeout_ops, &smu_timeout_attempts, 0644);
 MODULE_PARM_DESC(smu_timeout_attempts, "When executing an SMU command, the driver will retry this many times before considering a command to have timed out. Default: 8192");

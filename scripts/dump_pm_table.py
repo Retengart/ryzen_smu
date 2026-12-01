@@ -6,6 +6,7 @@ import struct
 import subprocess
 from time import sleep
 from pm_table import read_pm_snapshot
+from processor import read_codename
 
 FS_PATH = "/sys/kernel/ryzen_smu_drv/"
 VER_PATH = FS_PATH + "version"
@@ -43,54 +44,6 @@ def read_file32(file):
         return False
 
     return result
-
-
-def read_file_str(file, expectedLen=9):
-    try:
-        with open(file, "r") as fp:
-            result = fp.read(expectedLen)
-            fp.close()
-    except:
-        return False
-
-    if len(result) != expectedLen:
-        print("Read file ({0}) failed with {1}".format(file, len(result)))
-        return False
-
-    return result
-
-
-def getCodeName():
-    codenames = [
-        "Unspecified",
-        "Colfax",
-        "Renoir",
-        "Picasso",
-        "Matisse",
-        "Threadripper",
-        "Castle Peak",
-        "Raven Ridge",
-        "Raven Ridge 2",
-        "Summit Ridge",
-        "Pinnacle Ridge",
-        "Rembrandt",
-        "Vermeer",
-        "Vangogh",
-        "Cezanne",
-        "Milan",
-        "Dali",
-        "Lucienne",
-        "Naples",
-        "Chagall",
-        "Raphael",
-        "Phoenix",
-    ]
-    args = read_file_str(CN_PATH, 2)
-
-    if args != False and int(args) != 0:
-        return codenames[int(args)]
-
-    return False
 
 
 def dump(prefix, codename, version, idx):
@@ -154,7 +107,7 @@ def dumperPreInit():
         print("PM Tables are not supported for this model of processor.")
         exit(3)
 
-    codename = getCodeName()
+    codename = read_codename(CN_PATH)
 
     if codename == False:
         print("Unable to retrieve the processor codename")
@@ -188,20 +141,26 @@ def main():
         sleep(DELAY)
 
     print("Dumping {:d} instances of the PM table during full load ...".format(SAMPLES))
-    subprocess.Popen(
-        'sh -c "{0} -11 -c -f > /dev/null 2>&1 < /dev/zero"'.format(testerPath),
-        shell=True,
-    )
-
-    i = 0
-    while i < SAMPLES:
-        dump("load", codename, version, i)
-        i = i + 1
-        sleep(DELAY)
-
-    subprocess.run("killall -9 {0}".format(tester), shell=True)
+    level = "-11" if tester == "pigz" else "-9"
+    with open(os.devnull, "wb") as sink, open("/dev/zero", "rb") as source:
+        with subprocess.Popen([testerPath, level, "-c", "-f"], stdin=source,
+                              stdout=sink, stderr=sink) as worker:
+            try:
+                for i in range(SAMPLES):
+                    if worker.poll() is not None:
+                        raise RuntimeError("Compression workload exited before sampling finished")
+                    dump("load", codename, version, i)
+                    sleep(DELAY)
+            finally:
+                worker.terminate()
+                try:
+                    worker.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    worker.kill()
+                    worker.wait()
     print("Done!")
 
 
-main()
+if __name__ == "__main__":
+    main()
 

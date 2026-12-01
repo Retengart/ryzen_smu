@@ -1,8 +1,11 @@
 #!/bin/python
 
 import os
+import sys
 import struct
-from time import sleep
+from pathlib import Path
+from transaction import transact
+from processor import firmware_version, read_codename
 
 FS_PATH = "/sys/kernel/ryzen_smu_drv/"
 
@@ -68,20 +71,10 @@ def write_file192(file, v1, v2, v3, v4, v5, v6):
     return result == 24
 
 
-def read_file_str(file, expectedLen=9):
-    with open(file, "r") as fp:
-        result = fp.read(expectedLen)
-        fp.close()
-
-    if len(result) != expectedLen:
-        print("Read file ({0}) failed with {1}".format(file, len(result)))
-        return False
-
-    # version contains \n which breaks comparison and introduces extra new lines
-    return result.strip()
-
-
 def read_smn_addr(addr):
+    result = transact(3, addr, [0] * 6)
+    if result is not None:
+        return result[0]
     if write_file32(SMN_PATH, addr) == False:
         print("Failed to read SMN address: {:08X}".format(addr))
         return 0
@@ -95,51 +88,29 @@ def read_smn_addr(addr):
 
 
 def write_smn_addr(addr, value):
+    if transact(4, addr, [value, 0, 0, 0, 0, 0]) is not None:
+        return True
     if write_file64(SMN_PATH, addr, value) == False:
         print(
             "Failed to write SMN address {:08X} with value: {:08X}".format(addr, value)
         )
         return False
 
-    return True
+    return read_file32(SMN_PATH) == 1
 
 
 def smu_command(op, arg1, arg2=0, arg3=0, arg4=0, arg5=0, arg6=0):
-    check = True
-
-    # Check if SMU is currently executing a command
+    args = transact(0, op, [arg1, arg2, arg3, arg4, arg5, arg6])
+    if args is not None:
+        return args
+    if not write_file192(SMU_ARGS, arg1, arg2, arg3, arg4, arg5, arg6):
+        return False
+    if not write_file32(RSMU_CMD, op):
+        return False
+    # sysfs store returns after the mailbox request completes.
     value = read_file32(RSMU_CMD)
-    if value != False:
-        while int(value) == 0:
-            print("Wating for existing SMU command to complete ...")
-            sleep(1)
-            value = read_file32(RSMU_CMD)
-    else:
-        print("Failed to get SMU status response")
-        return False
-
-    # Write all arguments to the appropriate files
-    if write_file192(SMU_ARGS, arg1, arg2, arg3, arg4, arg5, arg6) == False:
-        print("Failed to write SMU arguments")
-        return False
-
-    # Write the command
-    if write_file32(RSMU_CMD, op) == False:
-        print("Failed to execute the SMU command: {:08X}".format(op))
-
-    # Check for the result:
-    value = read_file32(RSMU_CMD)
-    if value != False:
-        while value == 0:
-            print("Wating for existing SMU command to complete ...")
-            sleep(1)
-            value = read_file32(RSMU_CMD)
-    else:
-        print("SMU OP readback returned false")
-        return False
-
     if value != 1:
-        print("SMU Command Result Failed: " + value)
+        print(f"SMU Command Result Failed: 0x{value:02x}")
         return False
 
     args = read_file192(SMU_ARGS)
@@ -157,12 +128,9 @@ def test_get_version():
     if args == False:
         return False
 
-    v_test = "{:d}.{:d}.{:d}".format(
-        args[0] >> 16 & 0xFF, args[0] >> 8 & 0xFF, args[0] & 0xFF
-    )
-
-    if v_test == read_file_str(VER_PATH, 8):
-        print("Retrieved SMU Version: v{0}".format(v_test.split("\n")[0]))
+    v_test = firmware_version(args[0])
+    if v_test == Path(VER_PATH).read_text().strip():
+        print(f"Retrieved SMU Version: v{v_test}")
         return True
 
     print("SMU Test: Failed!")
@@ -170,39 +138,8 @@ def test_get_version():
 
 
 def test_get_codename():
-    codenames = [
-        "Unspecified",
-        "Colfax",
-        "Renoir",
-        "Picasso",
-        "Matisse",
-        "Threadripper",
-        "Castle Peak",
-        "Raven Ridge",
-        "Raven Ridge 2",
-        "Summit Ridge",
-        "Pinnacle Ridge",
-        "Rembrandt",
-        "Vermeer",
-        "Vangogh",
-        "Cezanne",
-        "Milan",
-        "Dali",
-        "Lucienne",
-        "Naples",
-        "Chagall",
-        "Raphael",
-        "Phoenix",
-        "Hawk Point",
-    ]
-    args = read_file_str(CN_PATH, 3)
-
-    if args != False and int(args) != 0 and int(args) < len(codenames):
-        print("Processor Code Name: " + codenames[int(args)])
-        return True
-
-    print("Failed to detect processor code name!")
-    return False
+    print("Processor Code Name: " + read_codename(CN_PATH))
+    return True
 
 
 def main():
@@ -230,8 +167,13 @@ def main():
     if val != False:
         print("SMN Offset[0x50200]: 0x{:08x}\n".format(val))
         print("Everything seems to be working properly!")
+        return True
     else:
         print("Failed to read SMN address. Is your system supported?")
 
 
-main()
+if __name__ == "__main__":
+    try:
+        sys.exit(0 if main() else 1)
+    except (OSError, ValueError, struct.error) as error:
+        sys.exit(str(error))
