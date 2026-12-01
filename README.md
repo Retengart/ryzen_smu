@@ -1,4 +1,11 @@
-# Ryzen SMU
+# Ryzen SMU (`brauliobo/ryzen_smu`)
+
+> **Maintained hard fork for [`zensmu`](https://github.com/brauliobo/zensmu)** (forked from [`amkillam/ryzen_smu`](https://github.com/amkillam/ryzen_smu), originally by Leonardo Gates [`leogx9r/ryzen_smu`](https://gitlab.com/leogx9r/ryzen_smu), GPL-2.0).
+>
+> **v0.2.0 highlights:**
+> - Fixed mailbox retry counter wraparound, silent command rejection (`smu.c:213` false-OK), unchecked SMN writes, and `pm_table` `PAGE_SIZE` overflow (converted to a thread-safe `bin_attribute` up to `0x2D74` bytes)
+> - Automatic `LLVM=1` detection for Clang-built kernels (e.g. CachyOS)
+> - Added Shimada Peak (Threadripper 9000 / PRO 9000WX), Strix Halo, Fire Range (`0x621101..0x621202`), Strix Point `0x5D000B`, Krackan/Gorgon Point (`0x650005`, `0x650007`, `0x650008`), Cezanne `0x400001..0x400004`, Phoenix 2 / Hawk Point `0x78`/`0x7C`, `CODENAME_RAVENRIDGE2` `pm_table_version`, and low-value SMU version handling on Lucienne/Renoir
 
 <img src="pics/preview1.jpg" width="400" height="650"> <img src="pics/preview2.jpg" width="400" height="650">
 

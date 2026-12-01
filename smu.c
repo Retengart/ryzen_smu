@@ -373,9 +373,11 @@ int smu_resolve_cpu_class(struct pci_dev *dev) {
       g_smu.codename = CODENAME_RAPHAEL;
       break;
     case 0x74:
+    case 0x78: // Phoenix 2
       g_smu.codename = CODENAME_PHOENIX;
       break;
     case 0x75:
+    case 0x7c: // Hawk Point variant
       g_smu.codename = CODENAME_HAWKPOINT;
       break;
     default:
@@ -395,10 +397,11 @@ int smu_resolve_cpu_class(struct pci_dev *dev) {
     case 0x24: // Strix Point (Ryzen AI 9 HX 370, family 0x1A model 0x24)
       g_smu.codename = CODENAME_STRIXPOINT;
       break;
-    case 0x44:
+    case 0x44: // Granite Ridge (Ryzen 9000) & Fire Range (Ryzen 9 9955HX)
+    case 0x47: // Fire Range variant
       g_smu.codename = CODENAME_GRANITERIDGE;
       break;
-    case 0x60: //Strixpoint Ryzen AI 350
+    case 0x60: // Krackan / Gorgon Point (Ryzen AI 350 / AI 7 450GE)
       g_smu.codename = CODENAME_STRIXPOINT;
       break;
     case 0x70: // Strix Halo (AI MAX+ 395)
@@ -940,6 +943,7 @@ enum smu_return_val smu_get_pm_table_version(struct pci_dev *dev,
    */
   switch (g_smu.codename) {
   case CODENAME_RAVENRIDGE:
+  case CODENAME_RAVENRIDGE2:
   case CODENAME_PICASSO:
     fn = 0x0c;
     break;
@@ -1073,6 +1077,7 @@ u32 smu_update_pmtable_size(u32 version) {
       g_smu.pm_dram_map_size = 0x88C;
       break;
     case 0x370003:
+    case 0x370004:
       g_smu.pm_dram_map_size = 0x8AC;
       break;
     case 0x370005:
@@ -1084,6 +1089,16 @@ u32 smu_update_pmtable_size(u32 version) {
     break;
   case CODENAME_CEZANNE:
     switch (version) {
+    case 0x400001:
+      g_smu.pm_dram_map_size = 0x910;
+      break;
+    case 0x400002:
+      g_smu.pm_dram_map_size = 0x928;
+      break;
+    case 0x400003:
+      g_smu.pm_dram_map_size = 0x94C;
+      break;
+    case 0x400004:
     case 0x400005:
       g_smu.pm_dram_map_size = 0x944;
       break;
@@ -1170,9 +1185,13 @@ u32 smu_update_pmtable_size(u32 version) {
   case CODENAME_GRANITERIDGE:
     switch (version) {
     case 0x620105:
+    case 0x621101: // Fire Range / updated AGESA 1-CCD
+    case 0x621102:
       g_smu.pm_dram_map_size = 0x724;
       break;
     case 0x620205:
+    case 0x621201: // Fire Range / updated AGESA 2-CCD (e.g. Ryzen 9 9955HX)
+    case 0x621202:
       g_smu.pm_dram_map_size = 0x994;
       break;
     default:
@@ -1214,7 +1233,9 @@ u32 smu_update_pmtable_size(u32 version) {
     case 0x5D000B: // AMD Ryzen AI 9 365 (Strix Point)
       g_smu.pm_dram_map_size = 0xD54;
       break;
+    case 0x650005: // Krackan Point (RyzenAdj)
     case 0x650007: // Ryzen AI 7 350 variant
+    case 0x650008: // Krackan / Gorgon Point (e.g. AMD Ryzen AI 7 450GE, zensmu#10)
       g_smu.pm_dram_map_size = 0xD54;
       break;
     default:
