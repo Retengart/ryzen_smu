@@ -5,6 +5,7 @@ import sys
 import struct
 import subprocess
 from time import sleep
+from pm_table import read_pm_snapshot
 
 FS_PATH = "/sys/kernel/ryzen_smu_drv/"
 VER_PATH = FS_PATH + "version"
@@ -27,13 +28,9 @@ def pm_table_supported():
 
 def read_pm_table():
     try:
-        with open(PM_PATH, "rb") as file:
-            content = file.read()
-            file.close()
-    except:
+        return read_pm_snapshot(PM_PATH)
+    except OSError:
         return False
-
-    return content
 
 
 def read_file32(file):

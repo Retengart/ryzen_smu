@@ -4,6 +4,7 @@ import os
 import sys
 import struct
 from time import sleep
+from pm_table import read_pm_snapshot
 
 # Hack to import local cpuid.py without installing it
 sys.path.append(os.path.abspath("."))
@@ -17,8 +18,6 @@ VER_PATH = FS_PATH + 'version'
 PM_PATH  = FS_PATH + 'pm_table'
 PMT_PATH = FS_PATH + 'pm_table_version'
 CN_PATH  = FS_PATH + 'codename'
-
-PM_TABLE_FP = False
 
 def is_root():
     return os.getenv("SUDO_USER") is not None or os.geteuid() == 0
@@ -83,15 +82,7 @@ def read_smn_addr(addr):
     return value
 
 def read_pm_table():
-    global PM_TABLE_FP
-
-    if PM_TABLE_FP == False:
-        PM_TABLE_FP = open(PM_PATH, "rb")
-
-    PM_TABLE_FP.seek(0, os.SEEK_SET)
-    content = PM_TABLE_FP.read()
-
-    return content
+    return read_pm_snapshot(PM_PATH)
 
 def read_float(buffer, offset):
     return struct.unpack("@f", buffer[offset:(offset + 4)])[0]

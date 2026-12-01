@@ -14,6 +14,8 @@
 #include <linux/atomic.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+#include <linux/kernfs.h>
+#include <linux/seq_file.h>
 #include <uapi/linux/stat.h>
 #include <linux/version.h>
 
@@ -125,23 +127,26 @@ static ssize_t codename_show(struct kobject *kobj, struct kobj_attribute *attr, 
 
 /* Serialises readers of the shared table buffer. */
 static DEFINE_MUTEX(pm_table_mutex);
-static unsigned int pm_passes_open;      /* passes begun at offset 0 and not yet read to the end */
+static unsigned int pm_passes_open;      /* incomplete reads of the current generation */
 static unsigned long pm_last_refresh;    /* jiffies of the last refresh */
+static unsigned long pm_generation = 1;
 
 /* PM tables can exceed a page (Storm Peak 0x1E3C), so the table is a binary attribute: the kernel
  * serves it in page-sized chunks and, because .size is set before the file is created, clamps every
  * read to the table. Readers start at offset 0 and read until they have pm_table_size bytes (see
  * lib/libsmu.c): the read at offset 0 refreshes the table from the SMU, the following chunks of the
  * same pass serve that snapshot. So that overlapping readers do not tear each other's passes, the
- * snapshot is not refreshed while another pass is still between its first and last chunk; a pass
- * that never reads to the end holds it for at most one second. A read that does not begin at
- * offset 0 returns the current snapshot. */
+ * snapshot is held for up to one second while a pass is incomplete. After a refresh, a
+ * continuation from the old generation returns -EAGAIN so the reader can restart at offset 0. */
 static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_CONST struct bin_attribute *attr,
                              char *buf, loff_t off, size_t count) {
+    struct seq_file *seq = filp->private_data;
+    struct kernfs_open_file *of = seq->private;
     size_t len = PM_TABLE_MAX_SIZE;
     size_t size;
+    unsigned long reader_generation;
 
-    if (off < 0)
+    if (off < 0 || !count)
         return 0;
 
     mutex_lock(&pm_table_mutex);
@@ -152,7 +157,15 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
     }
     if (count > size - off)
         count = size - off;
+
+    /* A binary sysfs attribute leaves kernfs's per-open private slot available. */
+    reader_generation = (unsigned long)of->priv;
     if (off == 0) {
+        if (reader_generation == pm_generation && pm_passes_open)
+            pm_passes_open--;
+        reader_generation = 0;
+        of->priv = NULL;
+
         if (!pm_passes_open || time_after_eq(jiffies, pm_last_refresh + HZ)) {
             if (smu_read_pm_table(g_driver.device, g_driver.pm_table, &len) != SMU_Return_OK) {
                 mutex_unlock(&pm_table_mutex);
@@ -160,12 +173,23 @@ static ssize_t pm_table_read(struct file *filp, struct kobject *kobj, BIN_ATTR_C
             }
             pm_last_refresh = jiffies;
             pm_passes_open = 0;
+            if (++pm_generation == 0)
+                pm_generation = 1;
         }
-        pm_passes_open++;
+    } else if (reader_generation && reader_generation != pm_generation) {
+        mutex_unlock(&pm_table_mutex);
+        return -EAGAIN;
     }
+
     memcpy(buf, g_driver.pm_table + off, count);
-    if (off + count >= size && pm_passes_open)
-        pm_passes_open--;
+    if (off + count == size) {
+        if (reader_generation && pm_passes_open)
+            pm_passes_open--;
+        of->priv = NULL;
+    } else if (!reader_generation) {
+        pm_passes_open++;
+        of->priv = (void *)pm_generation;
+    }
     mutex_unlock(&pm_table_mutex);
     return count;
 }
