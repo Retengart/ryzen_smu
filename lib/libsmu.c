@@ -16,6 +16,10 @@
  * along with this program.  If not, see <http://www.gnu.org/licenses/>.
  **/
 
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
@@ -48,19 +52,29 @@
 #define LIBSMU_MAX_SMU_VERSION_LEN      16
 
 static int try_open_path(const char* pathname, int mode, int* fd) {
-    int ret = 1;
+    *fd = open(pathname, mode | O_CLOEXEC);
+    return *fd >= 0;
+}
 
-    *fd = open(pathname, mode);
+static void close_descriptors(smu_obj_t* obj) {
+    int *fds[] = {
+        &obj->fd_smn, &obj->fd_rsmu_cmd, &obj->fd_mp1_smu_cmd,
+        &obj->fd_hsmp_smu_cmd, &obj->fd_smu_args, &obj->fd_pm_table,
+    };
+    int saved_errno = errno;
 
-    // Reset fd to zero to avoid attempting to close a -1 file descriptor.
-    if (*fd == -1)
-        ret = *fd = 0;
-
-    return ret;
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); ++i) {
+        if (*fds[i] >= 0) {
+            close(*fds[i]);
+            *fds[i] = -1;
+        }
+    }
+    errno = saved_errno;
 }
 
 static smu_return_val smu_init_parse(smu_obj_t* obj) {
-    int ver_maj, ver_min, ver_rev, ver_alt, len, i, c;
+    unsigned int ver_maj, ver_min, ver_rev, ver_alt;
+    int len, i, c, version_end;
     char rd_buf[1024];
     int tmp_fd, ret;
 
@@ -73,14 +87,16 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     ret = read(tmp_fd, rd_buf, LIBSMU_MAX_DRIVER_VERSION_LEN);
     close(tmp_fd);
 
-    if (ret < 0)
+    if (ret <= 0)
         return SMU_Return_RWError;
 
-    // The driver version must match the expected exactly.
-    if (strcmp(rd_buf, LIBSMU_SUPPORTED_DRIVER_VERSION "\n"))
+    rd_buf[ret] = '\0';
+    if (sscanf(rd_buf, "%u.%u.%u%n", &ver_maj, &ver_min, &ver_rev, &version_end) != 3 ||
+        strcmp(rd_buf + version_end, "\n") != 0 ||
+        ver_maj != 0 || ver_rev > 255 ||
+        (ver_min != 2 && !(ver_min == 1 && ver_rev == 7)))
         return SMU_Return_DriverVersion;
 
-    sscanf(rd_buf, "%d.%d.%d\n", &ver_maj, &ver_min, &ver_rev);
     obj->driver_version = ver_maj << 16 | ver_min << 8 | ver_rev;
 
     // The version of the SMU **MUST** be present.
@@ -90,9 +106,10 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     ret = read(tmp_fd, rd_buf, LIBSMU_MAX_SMU_VERSION_LEN);
     close(tmp_fd);
 
-    if (ret < 0)
+    if (ret <= 0)
         return SMU_Return_RWError;
 
+    rd_buf[ret] = '\0';
     len = strlen(rd_buf);
     for (i = 0, c = 0; i < len; i++)
         if (rd_buf[i] == '.')
@@ -102,19 +119,18 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     // We account for both.
     switch (c) {
         case 2:
-            ret = sscanf(rd_buf, "%d.%d.%d\n", &ver_maj, &ver_min, &ver_rev);
+            if (sscanf(rd_buf, "%u.%u.%u", &ver_maj, &ver_min, &ver_rev) != 3)
+                return SMU_Return_RWError;
             obj->smu_version = ver_maj << 16 | ver_min << 8 | ver_rev;
             break;
         case 3:
-            ret = sscanf(rd_buf, "%d.%d.%d.%d\n", &ver_maj, &ver_min, &ver_rev, &ver_alt);
+            if (sscanf(rd_buf, "%u.%u.%u.%u", &ver_maj, &ver_min, &ver_rev, &ver_alt) != 4)
+                return SMU_Return_RWError;
             obj->smu_version = ver_maj << 24 | ver_min << 16 | ver_rev << 8 | ver_alt;
             break;
         default:
             return SMU_Return_RWError;
     }
-
-    if (ret == EOF || ret < 3)
-        return SMU_Return_RWError;
 
     // Codename must also be present.
     if (!try_open_path(CODENAME_PATH, O_RDONLY, &tmp_fd))
@@ -123,9 +139,10 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     ret = read(tmp_fd, rd_buf, 3);
     close(tmp_fd);
 
-    if (ret < 0)
+    if (ret <= 0)
         return SMU_Return_RWError;
 
+    rd_buf[ret] = '\0';
     obj->codename = atoi(rd_buf);
 
     if (obj->codename <= CODENAME_UNDEFINED ||
@@ -137,15 +154,16 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
         return SMU_Return_DriverNotPresent;
 
     // This only specifies an enumeration for the IF version.
-    ret = read(tmp_fd, rd_buf, sizeof(rd_buf));
+    ret = read(tmp_fd, rd_buf, sizeof(rd_buf) - 1);
     close(tmp_fd);
 
-    if (ret < 0)
+    if (ret <= 0)
         return SMU_Return_RWError;
 
-    ret = sscanf(rd_buf, "%d\n", (int*)&obj->smu_if_version);
-    if (ret == EOF || ret > 3)
+    rd_buf[ret] = '\0';
+    if (sscanf(rd_buf, "%u", &ver_maj) != 1)
         return SMU_Return_RWError;
+    obj->smu_if_version = ver_maj;
 
     // This file doesn't need to exist if PM Tables aren't supported.
     if (!try_open_path(PM_VERSION_PATH, O_RDONLY, &tmp_fd))
@@ -154,7 +172,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     ret = read(tmp_fd, &obj->pm_table_version, sizeof(obj->pm_table_version));
     close(tmp_fd);
 
-    if (ret <= 0)
+    if (ret != sizeof(obj->pm_table_version))
         return SMU_Return_RWError;
 
     // If the PM table contains a version, a size file MUST exist.
@@ -164,7 +182,7 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
     ret = read(tmp_fd, &obj->pm_table_size, sizeof(obj->pm_table_size));
     close(tmp_fd);
 
-    if (ret <= 0)
+    if (ret != sizeof(obj->pm_table_size))
         return SMU_Return_RWError;
 
     return SMU_Return_OK;
@@ -173,7 +191,14 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
 smu_return_val smu_init(smu_obj_t* obj) {
     int i, ret;
 
-    memset(obj, 0, sizeof(*obj));
+    *obj = (smu_obj_t) {
+        .fd_smn = -1,
+        .fd_rsmu_cmd = -1,
+        .fd_mp1_smu_cmd = -1,
+        .fd_hsmp_smu_cmd = -1,
+        .fd_smu_args = -1,
+        .fd_pm_table = -1,
+    };
 
     // Parse constants: SMU Version, Processor Codename, PM Table Size/Version
     ret = smu_init_parse(obj);
@@ -185,22 +210,33 @@ smu_return_val smu_init(smu_obj_t* obj) {
         !try_open_path(MP1_SMU_CMD_PATH, O_RDWR, &obj->fd_mp1_smu_cmd) ||
         !try_open_path(HSMP_SMU_CMD_PATH, O_RDWR, &obj->fd_hsmp_smu_cmd) ||
         !try_open_path(SMU_ARG_PATH, O_RDWR, &obj->fd_smu_args))
-        return SMU_Return_RWError;
+        goto failed;
 
     // RSMU is optionally supported for some codenames.
     if (try_open_path(RSMU_CMD_PATH, O_RDWR, &obj->fd_rsmu_cmd)) {
         // This file may optionally exist only if PM tables are supported AND RSMU as well.
         if (smu_pm_tables_supported(obj) &&
             !try_open_path(PM_PATH, O_RDONLY, &obj->fd_pm_table))
-            return SMU_Return_RWError;
+            goto failed;
     }
 
-    for (i = 0; i < SMU_MUTEX_COUNT; i++)
-        pthread_mutex_init(&obj->lock[i], NULL);
+    for (i = 0; i < SMU_MUTEX_COUNT; i++) {
+        ret = pthread_mutex_init(&obj->lock[i], NULL);
+        if (ret != 0) {
+            while (i > 0)
+                pthread_mutex_destroy(&obj->lock[--i]);
+            errno = ret;
+            goto failed;
+        }
+    }
 
     obj->init = 1;
 
     return SMU_Return_OK;
+
+failed:
+    close_descriptors(obj);
+    return SMU_Return_RWError;
 }
 
 void smu_free(smu_obj_t* obj) {
@@ -209,23 +245,7 @@ void smu_free(smu_obj_t* obj) {
     if (!obj->init)
         return;
 
-    if (obj->fd_smn)
-        close(obj->fd_smn);
-
-    if (obj->fd_rsmu_cmd)
-        close(obj->fd_rsmu_cmd);
-
-    if (obj->fd_mp1_smu_cmd)
-        close(obj->fd_mp1_smu_cmd);
-
-    if (obj->fd_hsmp_smu_cmd)
-        close(obj->fd_hsmp_smu_cmd);
-
-    if (obj->fd_smu_args)
-        close(obj->fd_smu_args);
-
-    if (obj->fd_pm_table)
-        close(obj->fd_pm_table);
+    close_descriptors(obj);
 
     for (i = 0; i < SMU_MUTEX_COUNT; i++)
         pthread_mutex_destroy(&obj->lock[i]);
@@ -301,7 +321,8 @@ smu_return_val smu_write_smn_addr(smu_obj_t* obj, unsigned int address, unsigned
 
 smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args,
     enum smu_mailbox mailbox) {
-    unsigned int ret, status, fd_smu_cmd;
+    unsigned int ret, status;
+    int fd_smu_cmd;
 
     // Don't attempt to execute without initialization.
     if (!obj->init)
@@ -322,7 +343,7 @@ smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args
     }
 
     // Check if fd is valid.
-    if (!fd_smu_cmd)
+    if (fd_smu_cmd < 0)
         return SMU_Return_Unsupported;
 
     pthread_mutex_lock(&obj->lock[SMU_MUTEX_CMD]);
@@ -368,8 +389,7 @@ BREAK_OUT:
 }
 
 smu_return_val smu_read_pm_table(smu_obj_t* obj, unsigned char* dst, size_t dst_len) {
-    int ret;
-    size_t total;
+    smu_return_val ret = SMU_Return_RWError;
 
     // Don't attempt to execute without initialization.
     if (!obj->init)
@@ -377,26 +397,35 @@ smu_return_val smu_read_pm_table(smu_obj_t* obj, unsigned char* dst, size_t dst_
 
     if (dst_len != obj->pm_table_size)
         return SMU_Return_InsufficientSize;
+    if (obj->fd_pm_table < 0)
+        return SMU_Return_RWError;
 
     pthread_mutex_lock(&obj->lock[SMU_MUTEX_PM]);
 
-    // The table is served in page-sized chunks: the read at offset 0 refreshes it from the
-    // SMU, the following reads of the same pass return that snapshot.
-    lseek(obj->fd_pm_table, 0, SEEK_SET);
-    total = 0;
-    while (total < obj->pm_table_size) {
-        ret = read(obj->fd_pm_table, dst + total, obj->pm_table_size - total);
-        if (ret < 0 && errno == EINTR)
-            continue;
-        if (ret <= 0)
-            break;
-        total += ret;
-    }
+    // EAGAIN on a continuation means the driver has replaced that snapshot.
+    for (unsigned int attempt = 0; attempt < 3; ++attempt) {
+        size_t total = 0;
+        ssize_t n = 0;
 
-    if (total != obj->pm_table_size)
-        ret = SMU_Return_RWError;
-    else
-        ret = SMU_Return_OK;
+        if (lseek(obj->fd_pm_table, 0, SEEK_SET) < 0)
+            break;
+
+        while (total < dst_len) {
+            n = read(obj->fd_pm_table, dst + total, dst_len - total);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            total += n;
+        }
+
+        if (total == dst_len) {
+            ret = SMU_Return_OK;
+            break;
+        }
+        if (n >= 0 || errno != EAGAIN)
+            break;
+    }
 
     pthread_mutex_unlock(&obj->lock[SMU_MUTEX_PM]);
 

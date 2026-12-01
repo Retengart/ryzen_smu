@@ -23,8 +23,8 @@
 #include <string.h>
 #include <pthread.h>
 
-/* Version the loaded driver must use to be compatible. */
-#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.1.7"
+/* Current driver version. libsmu supports the 0.1.7 and 0.2.x sysfs ABIs. */
+#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.2.1"
 
 /**
  * SMU Mailbox Target
