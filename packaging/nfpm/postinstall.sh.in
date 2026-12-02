@@ -1,117 +1,40 @@
+#!/bin/sh
+set -eu
 
-load_dkms_paths || fail 'could not determine the configured DKMS paths'
-kernel="$(uname -r)"
-arch="$(uname -m)"
-previous="$(installed_version "$kernel" "$arch")" || fail "could not inspect DKMS for $kernel"
-resolved="$(modinfo -n ryzen_smu 2>/dev/null)" || resolved=
-was_loaded=0
-module_present && was_loaded=1
+# Debian passes the previously configured version; RPM passes the instance count.
+case "${1:-}" in
+    configure) reload=${2:+yes} ;;
+    ""|0|1) reload= ;;
+    *[!0-9]*) exit 0 ;; # abort-* and other Debian recovery actions
+    *) reload=yes ;;
+esac
+[ -d /sys/module/ryzen_smu ] || reload=
 
-fallback=
-if [ -n "$previous" ] || [ -n "$resolved" ] || [ "$was_loaded" = 1 ]; then
-    owned_source "$previous" >/dev/null || fail "no package-owned DKMS fallback is available for $kernel"
-    fallback="$(disk_id "$previous" "$kernel" "$arch")" || fail "could not verify the installed DKMS build for $kernel"
-    if [ "$was_loaded" = 1 ] && [ "$(running_id)" != "$fallback" ]; then
-        fail "leaving the running driver for $kernel in place; it differs from the installed DKMS build"
-    fi
-    if [ "$previous" = "$VERSION" ]; then
-        if load_verified "$fallback"; then
-            exit 0
-        fi
-        fail "verified ryzen_smu/$VERSION on disk, but its activation failed; check Secure Boot and kernel diagnostics"
-    fi
+VER="@VERSION@"
+KERNEL="$(uname -r)"
+if ! command -v dkms >/dev/null 2>&1; then
+    echo "ryzen-smu-dkms: DKMS unavailable; skipping driver installation." >&2
+    exit 0
 fi
-
-target="$SOURCE_TREE/ryzen_smu-$VERSION"
-registry="$DKMS_TREE/ryzen_smu/$VERSION"
-source_state=existing
-added=0
-if [ -e "$registry" ] || [ -L "$registry" ]; then
-    target="$(owned_source "$VERSION")" || fail "ryzen_smu/$VERSION is already registered outside this package"
+if dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
+    reload=
 else
-    mkdir -p -- "$SOURCE_TREE" || fail 'could not create the configured DKMS source tree'
-    source_state="$(stage_sources "$PACKAGE_SOURCES" "$target" "$VERSION")" ||
-        fail "could not stage ryzen_smu/$VERSION"
-fi
-if [ ! -e "$registry" ]; then
-    if ! dkms_run add -m ryzen_smu -v "$VERSION"; then
-        # A failed add can leave a registration. Clean up only if it is absent.
-        if [ "$source_state" = created ] && [ ! -e "$registry" ] && [ ! -L "$registry" ]; then
-            remove_registration "$VERSION" "$target" || true
-        fi
-        fail "could not register ryzen_smu/$VERSION"
-    fi
-    added=1
-fi
-if ! dkms_run build -m ryzen_smu -v "$VERSION" -k "$kernel" -a "$arch"; then
-    discard_candidate "$VERSION" "$target" "$added" "$source_state"
-    fail "could not build ryzen_smu/$VERSION for $kernel"
-fi
-candidate="$(retained_id "$VERSION" "$kernel" "$arch")" || {
-    discard_candidate "$VERSION" "$target" "$added" "$source_state"
-    fail "could not verify the new DKMS build for $kernel"
-}
-
-# Compilation can be slow. Recheck both the disk fallback and the live driver
-# before promotion, and the live identity again before deciding to unload.
-current="$(installed_version "$kernel" "$arch")" || {
-    discard_candidate "$VERSION" "$target" "$added" "$source_state"
-    fail "could not recheck DKMS for $kernel before promotion"
-}
-if [ "$current" != "$previous" ] ||
-    { [ -n "$fallback" ] && [ "$(disk_id "$previous" "$kernel" "$arch")" != "$fallback" ]; } ||
-    { [ -z "$fallback" ] && modinfo -n ryzen_smu >/dev/null 2>&1; } ||
-    { [ "$was_loaded" = 1 ] && [ "$(running_id)" != "$fallback" ]; } ||
-    { [ "$was_loaded" = 0 ] && module_present; }; then
-    discard_candidate "$VERSION" "$target" "$added" "$source_state"
-    fail 'driver state changed during compilation; kept the current driver in place'
-fi
-
-activation_attempted=0
-if dkms_run install -m ryzen_smu -v "$VERSION" -k "$kernel" -a "$arch" --force &&
-    [ "$(installed_version "$kernel" "$arch")" = "$VERSION" ] &&
-    [ "$(disk_id "$VERSION" "$kernel" "$arch")" = "$candidate" ]; then
-    if [ -d "$DRIVER_SYSFS" ] && [ "$(running_id)" = "$candidate" ]; then
+    if ! dkms status -m ryzen_smu -v "${VER}" 2>/dev/null | grep -q ryzen_smu &&
+       ! dkms add -m ryzen_smu -v "${VER}"; then
+        echo "ryzen-smu-dkms: could not register ryzen_smu/${VER}; skipping activation." >&2
         exit 0
     fi
-    if { [ "$was_loaded" = 0 ] && ! module_present; } ||
-        { [ "$was_loaded" = 1 ] && [ "$(running_id)" = "$fallback" ] && modprobe -r ryzen_smu; }; then
-        activation_attempted=1
-        if load_verified "$candidate"; then
-            exit 0
-        fi
+    if ! dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}" ||
+       ! dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" --force; then
+        echo "ryzen-smu-dkms: DKMS build or install failed for ${KERNEL}; skipping activation. Check kernel headers and dkms status." >&2
+        exit 0
     fi
 fi
 
-echo "$PACKAGE_NAME: could not install or activate ryzen_smu/$VERSION for $kernel." >&2
-if [ -n "$fallback" ]; then
-    if [ "$(installed_version "$kernel" "$arch")" != "$previous" ] ||
-        [ "$(disk_id "$previous" "$kernel" "$arch")" != "$fallback" ]; then
-        dkms_run install -m ryzen_smu -v "$previous" -k "$kernel" -a "$arch" --force || true
+if command -v modprobe >/dev/null 2>&1; then
+    if [ -n "$reload" ] && ! modprobe -r ryzen_smu; then
+        echo "ryzen-smu-dkms: could not unload ryzen_smu; reboot to use the installed build." >&2
+    elif [ ! -d /sys/module/ryzen_smu ] && ! modprobe ryzen_smu; then
+        echo "ryzen-smu-dkms: could not load ryzen_smu/${VER}; check Secure Boot / MOK signing or dmesg." >&2
     fi
-    if [ "$(installed_version "$kernel" "$arch")" != "$previous" ] ||
-        [ "$(disk_id "$previous" "$kernel" "$arch")" != "$fallback" ]; then
-        echo "$PACKAGE_NAME: could not verify restoration of ryzen_smu/$previous on disk." >&2
-    elif [ "$activation_attempted" = 0 ]; then
-        echo "$PACKAGE_NAME: verified the previous ryzen_smu/$previous on disk." >&2
-    else
-        # Only unload the candidate we built. An unrelated module may have
-        # appeared between promotion and rollback.
-        if [ "$(running_id)" = "$candidate" ]; then
-            modprobe -r ryzen_smu || true
-        fi
-        if { ! module_present || [ "$(running_id)" = "$fallback" ]; } &&
-            { [ "$was_loaded" = 0 ] || load_verified "$fallback"; }; then
-            echo "$PACKAGE_NAME: restored the previous ryzen_smu/$previous." >&2
-        else
-            echo "$PACKAGE_NAME: restored ryzen_smu/$previous on disk; live restoration could not be verified." >&2
-        fi
-    fi
-elif [ "$(disk_id "$VERSION" "$kernel" "$arch")" = "$candidate" ]; then
-    if [ "$activation_attempted" = 1 ] && [ "$(running_id)" = "$candidate" ]; then
-        modprobe -r ryzen_smu || echo "$PACKAGE_NAME: could not unload the failed build." >&2
-    fi
-    echo "$PACKAGE_NAME: verified the installed build on disk; loading failed. Check Secure Boot and kernel diagnostics." >&2
 fi
-discard_candidate "$VERSION" "$target" "$added" "$source_state"
-exit 1

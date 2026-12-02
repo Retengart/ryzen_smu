@@ -19,11 +19,6 @@ overrides:
       - dkms
       - make
       - gcc
-      - binutils
-      - kmod
-      - gzip
-      - xz-utils
-      - zstd
     recommends:
       - linux-headers-generic | linux-headers-amd64
   rpm:
@@ -32,15 +27,10 @@ overrides:
       - make
       - gcc
       - kernel-devel
-      - binutils
-      - kmod
-      - gzip
-      - xz
-      - zstd
 
 contents:
   - src: build/dkms/*
-    dst: /usr/share/ryzen-smu-dkms/
+    dst: "/usr/src/ryzen_smu-${RYZEN_SMU_VERSION}/"
     expand: true
     file_info:
       mode: 0644
@@ -57,6 +47,5 @@ contents:
       mode: 0644
 
 scripts:
-  preinstall: build/scripts/preinstall.sh
   postinstall: build/scripts/postinstall.sh
   preremove: build/scripts/preremove.sh
