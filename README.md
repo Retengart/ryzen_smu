@@ -91,6 +91,16 @@ The kernel module may be installed either by DKMS or manually building and inser
 
 Be sure kernel headers, dev utilities such as `gcc` and `make` are installed beforehand.
 
+### Release DEB and RPM packages
+
+The `ryzen-smu-dkms` package places its source payload in `/usr/share/ryzen-smu-dkms` and
+stages versioned sources in the configured DKMS source tree. During upgrades from older
+packages, the preinstall hook retains the registered source tree before unpacking.
+Before reloading an existing module, the hooks compare the running kernel's module
+build ID with the installed file and retained DKMS build. A failed replacement returns
+an error and attempts to restore the previous package-owned build for that kernel.
+On a first install, a verified build can remain on disk if Secure Boot prevents loading.
+
 ### Ubuntu / Debian
 
 ```sh

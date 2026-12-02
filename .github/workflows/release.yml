@@ -37,7 +37,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential \
-            linux-headers-$(uname -r)
+            "linux-headers-$(uname -r)"
 
       - name: Run offline tests
         run: python3 -m unittest discover -s tests -v
@@ -51,9 +51,7 @@ jobs:
           make dkms-stage DKMS_STAGE_DIR=build/dkms VERSION="${VERSION}"
           make -C build/dkms modules
           make -C build/dkms clean
-          sed "s/@VERSION@/${VERSION}/g" packaging/nfpm/postinstall.sh.in > build/scripts/postinstall.sh
-          sed "s/@VERSION@/${VERSION}/g" packaging/nfpm/preremove.sh.in > build/scripts/preremove.sh
-          chmod 0755 build/scripts/postinstall.sh build/scripts/preremove.sh
+          sh packaging/nfpm/render-hooks.sh "${VERSION}" build/scripts
           tar -C build/dkms -czf "dist/ryzen-smu-dkms-src-${VERSION}.tar.gz" .
 
       - name: Install nFPM

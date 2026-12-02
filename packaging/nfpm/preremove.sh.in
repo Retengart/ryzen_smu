@@ -1,21 +1,38 @@
-#!/bin/sh
-set -eu
 
-# Skip removal during deb/rpm package upgrades; only remove on full uninstall.
+# dpkg passes an action; RPM passes the number of remaining packages.
 case "${1:-}" in
-    upgrade|failed-upgrade|deconfigure)
-        exit 0
-        ;;
-esac
-case "${1:-}" in
-    ""|*[!0-9]*|0) ;;
+    upgrade|failed-upgrade|deconfigure) exit 0 ;;
+    ''|0|*[!0-9]*) ;;
     *) exit 0 ;;
 esac
 
-VER="@VERSION@"
-if command -v modprobe >/dev/null 2>&1; then
-    modprobe -r ryzen_smu >/dev/null 2>&1 || true
+load_dkms_paths || fail 'could not determine the configured DKMS paths; kept the driver sources'
+kernel="$(uname -r)"
+arch="$(uname -m)"
+installed="$(installed_version "$kernel" "$arch")" || fail "could not inspect DKMS for $kernel; kept the driver sources"
+if module_present; then
+    owned_id=
+    if owned_source "$installed" >/dev/null; then
+        owned_id="$(disk_id "$installed" "$kernel" "$arch")" || owned_id=
+    fi
+    if [ -n "$owned_id" ] && [ "$(running_id)" = "$owned_id" ]; then
+        modprobe -r ryzen_smu || fail 'could not unload the running package-owned driver; kept its sources'
+    else
+        echo "$PACKAGE_NAME: kept the running module because its ownership could not be verified." >&2
+    fi
 fi
-if command -v dkms >/dev/null 2>&1; then
-    dkms remove -m ryzen_smu -v "${VER}" --all >/dev/null 2>&1 || true
-fi
+
+failed=0
+for dir in "$SOURCE_TREE"/ryzen_smu-* "$DKMS_TREE"/ryzen_smu/*/.legacy-sources; do
+    [ ! -L "$dir" ] && [ -f "$dir/$MANAGED_MARKER" ] || continue
+    case "$dir" in
+        */.legacy-sources) registry="${dir%/*}"; version="${registry##*/}" ;;
+        *) version="${dir##*/ryzen_smu-}" ;;
+    esac
+    valid_component "$version" || continue
+    if ! remove_registration "$version" "$dir"; then
+        echo "$PACKAGE_NAME: failed to remove ryzen_smu/$version from DKMS; kept $dir." >&2
+        failed=1
+    fi
+done
+exit "$failed"
