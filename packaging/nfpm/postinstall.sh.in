@@ -8,16 +8,21 @@ case "${1:-}" in
     *[!0-9]*) exit 0 ;; # abort-* and other Debian recovery actions
     *) reload=yes ;;
 esac
-[ -d /sys/module/ryzen_smu ] || reload=
-
 VER="@VERSION@"
 KERNEL="$(uname -r)"
+pending=/run/ryzen-smu-dkms.reload
+# Sysfs creates a directory for each load. Only retry unloading the same instance.
+module_instance() { stat -Lc '%d:%i' /sys/module/ryzen_smu 2>/dev/null; }
+running="$(module_instance)" || running=
 if ! command -v dkms >/dev/null 2>&1; then
     echo "ryzen-smu-dkms: DKMS unavailable; skipping driver installation." >&2
     exit 0
 fi
 if dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
     reload=
+    if [ -n "$running" ] && [ -r "$pending" ] && IFS= read -r saved < "$pending" && [ "$saved" = "$VER $running" ]; then
+        reload=yes
+    fi
 else
     if ! dkms status -m ryzen_smu -v "${VER}" 2>/dev/null | grep -q ryzen_smu &&
        ! dkms add -m ryzen_smu -v "${VER}"; then
@@ -31,10 +36,13 @@ else
     fi
 fi
 
-if command -v modprobe >/dev/null 2>&1; then
-    if [ -n "$reload" ] && ! modprobe -r ryzen_smu; then
-        echo "ryzen-smu-dkms: could not unload ryzen_smu; reboot to use the installed build." >&2
-    elif [ ! -d /sys/module/ryzen_smu ] && ! modprobe ryzen_smu; then
-        echo "ryzen-smu-dkms: could not load ryzen_smu/${VER}; check Secure Boot / MOK signing or dmesg." >&2
-    fi
+command -v modprobe >/dev/null 2>&1 || exit 0
+if [ -n "$reload" ] && [ -n "$running" ] && [ "$(module_instance || :)" = "$running" ] && ! modprobe -r ryzen_smu; then
+    (umask 077; printf '%s\n' "$VER $running" > "$pending") 2>/dev/null || :
+    echo "ryzen-smu-dkms: could not unload ryzen_smu; reboot to use the installed build." >&2
+    exit 0
+fi
+rm -f "$pending" 2>/dev/null || :
+if [ ! -d /sys/module/ryzen_smu ] && ! modprobe ryzen_smu; then
+    echo "ryzen-smu-dkms: could not load ryzen_smu/${VER}; check Secure Boot / MOK signing or dmesg." >&2
 fi
