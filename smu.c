@@ -137,6 +137,7 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
                                      enum smu_mailbox mailbox) {
   u32 retries, tmp, i, rsp_addr, args_addr, cmd_addr;
   enum smu_return_val ret;
+  smu_req_args_t output;
 
   // == Pick the correct mailbox address. ==
   switch (mailbox) {
@@ -179,7 +180,7 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
   // post-decrement in the loop condition wrapped the counter on exhaustion and
   // turned a silent mailbox into an unbounded busy spin under the mutex.
   tmp = 0;
-  for (retries = smu_timeout_attempts; retries; retries--) {
+  for (retries = READ_ONCE(smu_timeout_attempts); retries; retries--) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
       pr_warn("Failed to perform initial probe on SMU RSP!\n");
@@ -221,7 +222,7 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
 
   // Step 5: Wait until the Response register is non-zero.
   tmp = 0;
-  for (retries = smu_timeout_attempts; retries; retries--) {
+  for (retries = READ_ONCE(smu_timeout_attempts); retries; retries--) {
     if (smu_read_address(dev, rsp_addr, &tmp) != SMU_Return_OK) {
       mutex_unlock(&amd_smu_mutex);
       pr_warn("Failed to perform probe on SMU RSP!\n");
@@ -256,10 +257,14 @@ enum smu_return_val smu_send_command(struct pci_dev *dev, u32 op,
 
   // Step 7: If a return argument is expected, the Argument register may be read
   //  at this time.
-  for (i = 0; i < SMU_REQ_MAX_ARGS; i++)
-    if (smu_read_address(dev, args_addr + (i * 4), &args->args[i]) !=
-        SMU_Return_OK)
-      pr_warn("Failed to fetch SMU ARG [%d]!\n", i);
+  for (i = 0; i < SMU_REQ_MAX_ARGS; i++) {
+    if (smu_read_address(dev, args_addr + (i * 4), &output.args[i]) !=
+        SMU_Return_OK) {
+      mutex_unlock(&amd_smu_mutex);
+      return SMU_Return_PCIFailed;
+    }
+  }
+  *args = output;
 
   mutex_unlock(&amd_smu_mutex);
 
@@ -1360,7 +1365,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
     version = 0xDEADC0DE;
 
     // These models require finding the PM table version to determine its size.
-    if (g_smu.codename == CODENAME_VERMEER ||
+    if (g_smu.codename == CODENAME_CASTLEPEAK ||
+        g_smu.codename == CODENAME_VERMEER ||
         g_smu.codename == CODENAME_MATISSE ||
         g_smu.codename == CODENAME_RAPHAEL ||
         g_smu.codename == CODENAME_GRANITERIDGE ||
@@ -1411,10 +1417,8 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
 
   // Check if we should tell the SMU to refresh the table via jiffies.
   // Use a minimum interval of 1 ms.
-  if (!g_smu.pm_jiffies ||
+  if (!g_smu.pm_transfer_ok ||
       time_after(jiffies, g_smu.pm_jiffies + msecs_to_jiffies(1))) {
-    g_smu.pm_jiffies = jiffies;
-
     ret = smu_transfer_table_to_dram(dev);
     // Zen 4/5 SMUs (e.g. Granite Ridge on module reload, Shimada Peak after boot)
     // can transiently refuse TransferTableSmu2Dram with 0xFD (CmdRejectedPrereq)
@@ -1436,15 +1440,20 @@ enum smu_return_val smu_read_pm_table(struct pci_dev *dev, unsigned char *dst,
         pr_warn_ratelimited("PM table transfer refused (0x%X), %d retries\n",
                             ret, tries);
     }
-    if (ret != SMU_Return_OK)
+    if (ret != SMU_Return_OK) {
+      g_smu.pm_transfer_ok = false;
       return ret;
-    g_smu.pm_transfer_ok = true;
+    }
 
     if (g_smu.pm_dram_map_size_alt) {
       ret = smu_transfer_2nd_table_to_dram(dev);
-      if (ret != SMU_Return_OK)
+      if (ret != SMU_Return_OK) {
+        g_smu.pm_transfer_ok = false;
         return ret;
+      }
     }
+    g_smu.pm_jiffies = jiffies;
+    g_smu.pm_transfer_ok = true;
   }
 
   // Primary PM Table size

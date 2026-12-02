@@ -43,19 +43,22 @@ clean:
 	rm -rf *.o
 
 dkms-install:
-	mkdir -p $(DKMS_ROOT_PATH)
-	cp $(CURDIR)/dkms.conf $(DKMS_ROOT_PATH)
-	cp $(CURDIR)/Makefile $(DKMS_ROOT_PATH)
-	cp $(CURDIR)/*.c $(DKMS_ROOT_PATH)
-	cp $(CURDIR)/*.h $(DKMS_ROOT_PATH)
-
-	sed -e "s/@CFLGS@/${MCFLAGS}/" \
-		-e "s/@VERSION@/$(VERSION)/" \
-		-i $(DKMS_ROOT_PATH)/dkms.conf
-
-	dkms add ryzen_smu/$(VERSION)
-	dkms build ryzen_smu/$(VERSION)
-	dkms install ryzen_smu/$(VERSION)
+	@set -e; \
+	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)")"; \
+	if [ -z "$$status" ]; then \
+		mkdir -p "$(DKMS_ROOT_PATH)"; \
+		cp "$(CURDIR)/Makefile" "$(CURDIR)"/*.c "$(CURDIR)"/*.h "$(DKMS_ROOT_PATH)/"; \
+		sed -e "s/@CFLGS@/${MCFLAGS}/" -e "s/@VERSION@/$(VERSION)/" \
+			"$(CURDIR)/dkms.conf" > "$(DKMS_ROOT_PATH)/dkms.conf"; \
+		dkms add -m "$(MOD)" -v "$(VERSION)"; \
+	fi; \
+	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)")"; \
+	case "$$status" in \
+		*": installed"*) exit 0 ;; \
+		*": built"*) ;; \
+		*) dkms build -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" ;; \
+	esac; \
+	dkms install -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)"
 
 dkms-uninstall:
 	dkms remove ryzen_smu/$(VERSION) --all

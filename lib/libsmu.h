@@ -24,7 +24,7 @@
 #include <pthread.h>
 
 /* Current driver version. libsmu supports the 0.1.7 and 0.2.x sysfs ABIs. */
-#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.2.1"
+#define LIBSMU_SUPPORTED_DRIVER_VERSION                    "0.2.2"
 
 /**
  * SMU Mailbox Target
@@ -101,6 +101,7 @@ typedef enum {
     CODENAME_HAWKPOINT,
     CODENAME_STORMPEAK,
     CODENAME_STRIXHALO,
+    CODENAME_SHIMADAPEAK,
     CODENAME_COUNT
 } smu_processor_codename;
 

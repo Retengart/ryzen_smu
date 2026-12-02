@@ -25,10 +25,13 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <fcntl.h>
+#include <sys/ioctl.h>
 
 #include "libsmu.h"
+#include "../ryzen_smu_ioctl.h"
 
 #define DRIVER_CLASS_PATH               "/sys/kernel/ryzen_smu_drv/"
+#define TRANSACTION_PATH                "/dev/ryzen_smu"
 
 #define DRIVER_VERSION_PATH             DRIVER_CLASS_PATH "drv_version"
 #define VERSION_PATH                    DRIVER_CLASS_PATH "version"
@@ -115,9 +118,13 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
         if (rd_buf[i] == '.')
             c++;
 
-    // Depending on the processor, there can be either a 3 or 4 part version segmentation.
-    // We account for both.
     switch (c) {
+        case 0:
+            if (sscanf(rd_buf, "%u%n", &ver_rev, &version_end) != 1 ||
+                ver_rev > 15 || strcmp(rd_buf + version_end, "\n") != 0)
+                return SMU_Return_RWError;
+            obj->smu_version = ver_rev;
+            break;
         case 2:
             if (sscanf(rd_buf, "%u.%u.%u", &ver_maj, &ver_min, &ver_rev) != 3)
                 return SMU_Return_RWError;
@@ -165,19 +172,18 @@ static smu_return_val smu_init_parse(smu_obj_t* obj) {
         return SMU_Return_RWError;
     obj->smu_if_version = ver_maj;
 
-    // This file doesn't need to exist if PM Tables aren't supported.
-    if (!try_open_path(PM_VERSION_PATH, O_RDONLY, &tmp_fd))
-        return SMU_Return_OK;
-
-    ret = read(tmp_fd, &obj->pm_table_version, sizeof(obj->pm_table_version));
-    close(tmp_fd);
-
-    if (ret != sizeof(obj->pm_table_version))
+    if (try_open_path(PM_VERSION_PATH, O_RDONLY, &tmp_fd)) {
+        ret = read(tmp_fd, &obj->pm_table_version, sizeof(obj->pm_table_version));
+        close(tmp_fd);
+        if (ret != sizeof(obj->pm_table_version))
+            return SMU_Return_RWError;
+    } else if (errno != ENOENT) {
         return SMU_Return_RWError;
+    }
 
     // If the PM table contains a version, a size file MUST exist.
     if (!try_open_path(PM_SIZE_PATH, O_RDONLY, &tmp_fd))
-        return SMU_Return_RWError;
+        return errno == ENOENT && !obj->pm_table_version ? SMU_Return_OK : SMU_Return_RWError;
 
     ret = read(tmp_fd, &obj->pm_table_size, sizeof(obj->pm_table_size));
     close(tmp_fd);
@@ -213,12 +219,9 @@ smu_return_val smu_init(smu_obj_t* obj) {
         goto failed;
 
     // RSMU is optionally supported for some codenames.
-    if (try_open_path(RSMU_CMD_PATH, O_RDWR, &obj->fd_rsmu_cmd)) {
-        // This file may optionally exist only if PM tables are supported AND RSMU as well.
-        if (smu_pm_tables_supported(obj) &&
-            !try_open_path(PM_PATH, O_RDONLY, &obj->fd_pm_table))
-            goto failed;
-    }
+    try_open_path(RSMU_CMD_PATH, O_RDWR, &obj->fd_rsmu_cmd);
+    if (obj->pm_table_size && !try_open_path(PM_PATH, O_RDONLY, &obj->fd_pm_table))
+        goto failed;
 
     for (i = 0; i < SMU_MUTEX_COUNT; i++) {
         ret = pthread_mutex_init(&obj->lock[i], NULL);
@@ -260,7 +263,9 @@ const char* smu_get_fw_version(smu_obj_t* obj) {
         return "Uninitialized";
 
     // Determine if this is a 24-bit or 32-bit version and show it accordingly.
-    if (obj->smu_version & 0xff000000) {
+    if (obj->smu_version <= 0x0F) {
+        sprintf(fw, "%u", obj->smu_version);
+    } else if (obj->smu_version & 0xff000000) {
         sprintf(fw, "%d.%d.%d.%d",
             (obj->smu_version >> 24) & 0xff, (obj->smu_version >> 16) & 0xff,
             (obj->smu_version >> 8) & 0xff, obj->smu_version & 0xff);
@@ -273,13 +278,35 @@ const char* smu_get_fw_version(smu_obj_t* obj) {
     return fw;
 }
 
+/* Zero means the device was absent before submission and the legacy sysfs
+ * path may be used. An ioctl error is final: the command may have run. */
+static int transact(struct ryzen_smu_transaction *tx) {
+    int fd = open(TRANSACTION_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 0 : -1;
+    int rc = ioctl(fd, RYZEN_SMU_TRANSACTION, tx);
+    int saved_errno = errno;
+    close(fd);
+    errno = saved_errno;
+    return rc < 0 ? -1 : 1;
+}
+
 smu_return_val smu_read_smn_addr(smu_obj_t* obj, unsigned int address, unsigned int* result) {
     unsigned int ret;
+    struct ryzen_smu_transaction tx = { .kind = RYZEN_SMU_SMN_READ, .selector = address };
 
     // Don't attempt to execute without initialization.
     if (!obj->init)
         return SMU_Return_Failed;
 
+    int native = transact(&tx);
+    if (native < 0)
+        return SMU_Return_RWError;
+    if (native) {
+        if (tx.status == SMU_Return_OK)
+            *result = tx.args[0];
+        return tx.status;
+    }
     pthread_mutex_lock(&obj->lock[SMU_MUTEX_SMN]);
 
     lseek(obj->fd_smn, 0, SEEK_SET);
@@ -298,11 +325,19 @@ BREAK_OUT:
 }
 
 smu_return_val smu_write_smn_addr(smu_obj_t* obj, unsigned int address, unsigned int value) {
-    unsigned int buffer[2], ret;
+    unsigned int buffer[2], status;
+    smu_return_val ret = SMU_Return_RWError;
+    struct ryzen_smu_transaction tx = {
+        .kind = RYZEN_SMU_SMN_WRITE, .selector = address, .args = { value },
+    };
 
     // Don't attempt to execute without initialization.
     if (!obj->init)
         return SMU_Return_Failed;
+
+    int native = transact(&tx);
+    if (native)
+        return native < 0 ? SMU_Return_RWError : tx.status;
 
     // buffer[0] contains the destination write target.
     // buffer[1] contains the value to write to the address.
@@ -311,12 +346,15 @@ smu_return_val smu_write_smn_addr(smu_obj_t* obj, unsigned int address, unsigned
 
     pthread_mutex_lock(&obj->lock[SMU_MUTEX_SMN]);
 
-    lseek(obj->fd_smn, 0, SEEK_SET);
-    ret = write(obj->fd_smn, buffer, sizeof(buffer));
+    if (lseek(obj->fd_smn, 0, SEEK_SET) >= 0 &&
+        write(obj->fd_smn, buffer, sizeof(buffer)) == sizeof(buffer) &&
+        lseek(obj->fd_smn, 0, SEEK_SET) >= 0 &&
+        read(obj->fd_smn, &status, sizeof(status)) == sizeof(status))
+        ret = status;
 
     pthread_mutex_unlock(&obj->lock[SMU_MUTEX_SMN]);
 
-    return ret == sizeof(buffer) ? SMU_Return_OK : SMU_Return_RWError;
+    return ret;
 }
 
 smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args,
@@ -346,6 +384,16 @@ smu_return_val smu_send_command(smu_obj_t* obj, unsigned int op, smu_arg_t* args
     if (fd_smu_cmd < 0)
         return SMU_Return_Unsupported;
 
+    struct ryzen_smu_transaction tx = { .kind = mailbox, .selector = op };
+    memcpy(tx.args, args->args, sizeof(tx.args));
+    int native = transact(&tx);
+    if (native < 0)
+        return SMU_Return_RWError;
+    if (native) {
+        if (tx.status == SMU_Return_OK)
+            memcpy(args->args, tx.args, sizeof(tx.args));
+        return tx.status;
+    }
     pthread_mutex_lock(&obj->lock[SMU_MUTEX_CMD]);
 
     lseek(obj->fd_smu_args, 0, SEEK_SET);
@@ -519,11 +567,15 @@ const char* smu_codename_to_str(smu_obj_t* obj) {
             return "Hawk Point";
         case CODENAME_STORMPEAK:
             return "Storm Peak";
+        case CODENAME_CHAGALL:
+            return "Chagall";
+        case CODENAME_SHIMADAPEAK:
+            return "Shimada Peak";
         default:
             return "Undefined";
     }
 }
 
 unsigned int smu_pm_tables_supported(smu_obj_t* obj) {
-    return obj->pm_table_size && obj->pm_table_version;
+    return obj->pm_table_size && obj->fd_pm_table >= 0;
 }

@@ -95,7 +95,7 @@ Be sure kernel headers, dev utilities such as `gcc` and `make` are installed bef
 
 ```sh
 sudo apt install dkms git build-essential linux-headers-$(uname -r)
-git clone https://github.com/amkillam/ryzen_smu.git
+git clone https://github.com/brauliobo/ryzen_smu.git
 cd ryzen_smu
 
 sudo make dkms-install
@@ -118,7 +118,7 @@ yay -S ryzen_smu-dkms-git
 The module may be built and inserted into the running kernel manually as follows:
 
 ```sh
-git clone https://github.com/amkillam/ryzen_smu.git
+git clone https://github.com/brauliobo/ryzen_smu.git
 cd ryzen_smu
 
 make
@@ -376,6 +376,15 @@ For example, on slower or busy systems, the SMU may be tied up resulting in comm
 to execute than normal. Allowed range is from `500` to `32768`, defaulting to `8192`.
 
 ## Userspace Library
+
+On drivers providing `/dev/ryzen_smu`, one `RYZEN_SMU_TRANSACTION` ioctl
+submits a mailbox command or SMN operation and returns its response to the
+same caller. The node is root-only by default. The fixed layout in
+[`ryzen_smu_ioctl.h`](ryzen_smu_ioctl.h) is shared by 32- and 64-bit clients.
+Set `kind`, `selector`, and the input `args`; check both the ioctl result and
+`status == 0x01` before using the output. An ioctl error can occur after
+submission. Repeating the operation through sysfs could submit it twice.
+The existing multi-file sysfs API remains available for older clients.
 
 Included in this project is a userspace library, located at [/lib](lib) to allow easy interaction
 with the driver. More details of the methods provided may be found in [libsmu.h](lib/libsmu.h).
