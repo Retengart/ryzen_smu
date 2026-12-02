@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test-and-build:
+    name: Unit Tests & Kernel Module Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            linux-headers-$(uname -r)
+
+      - name: Run offline tests (GCC)
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run offline tests (Clang ASan/UBSan)
+        env:
+          CC: "clang -fsanitize=address,undefined -fno-omit-frame-pointer"
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify dkms-stage and kernel module build
+        run: |
+          make dkms-stage DKMS_STAGE_DIR=build/dkms
+          ls -la build/dkms
+          test -f build/dkms/dkms.conf
+          test -f build/dkms/VERSION
+          test -f build/dkms/ryzen_smu_ioctl.h
+          make -C build/dkms modules
+          make -C build/dkms clean

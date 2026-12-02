@@ -1,7 +1,8 @@
 MOD 				:= ryzen_smu
-VERSION				:= 0.2.2
+VERSION				:= 0.2.3
 TARGET				:= $(shell uname -r)
 DKMS_ROOT_PATH			:= /usr/src/$(MOD)-$(VERSION)
+DKMS_STAGE_DIR			?= $(DKMS_ROOT_PATH)
 
 KERNEL_MODULES			:= /lib/modules/$(TARGET)
 
@@ -28,7 +29,7 @@ KMAKE				:= $(MAKE) -C $(KERNEL_BUILD) M=$(CURDIR) $(if $(LLVM),LLVM=$(LLVM))
 obj-m				:= $(MOD).o
 $(MOD)-objs		 	:= drv.o smu.o
 
-.PHONY: all modules clean dkms-install dkms-uninstall insmod checkmod
+.PHONY: all modules clean dkms-stage dkms-install dkms-uninstall insmod checkmod
 
 all: modules
 
@@ -42,14 +43,18 @@ clean:
 	@$(KMAKE) clean
 	rm -rf *.o
 
+dkms-stage:
+	mkdir -p "$(DKMS_STAGE_DIR)"
+	cp -f "$(CURDIR)/Makefile" "$(CURDIR)/LICENSE" "$(CURDIR)"/*.c "$(CURDIR)"/*.h "$(DKMS_STAGE_DIR)/"
+	sed -e "s/@CFLGS@/${MCFLAGS}/" -e "s/@VERSION@/$(VERSION)/" \
+		"$(CURDIR)/dkms.conf" > "$(DKMS_STAGE_DIR)/dkms.conf"
+	printf '%s\n' "$(VERSION)" > "$(DKMS_STAGE_DIR)/VERSION"
+
 dkms-install:
 	@set -e; \
 	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)")"; \
 	if [ -z "$$status" ]; then \
-		mkdir -p "$(DKMS_ROOT_PATH)"; \
-		cp "$(CURDIR)/Makefile" "$(CURDIR)"/*.c "$(CURDIR)"/*.h "$(DKMS_ROOT_PATH)/"; \
-		sed -e "s/@CFLGS@/${MCFLAGS}/" -e "s/@VERSION@/$(VERSION)/" \
-			"$(CURDIR)/dkms.conf" > "$(DKMS_ROOT_PATH)/dkms.conf"; \
+		$(MAKE) --no-print-directory dkms-stage DKMS_STAGE_DIR="$(DKMS_ROOT_PATH)" VERSION="$(VERSION)"; \
 		dkms add -m "$(MOD)" -v "$(VERSION)"; \
 	fi; \
 	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)")"; \

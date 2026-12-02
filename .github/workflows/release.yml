@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build/publish (e.g. v0.2.3)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-publish:
+    name: Build & Publish ryzen-smu-dkms Packages & Staged Source
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: meta
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            linux-headers-$(uname -r)
+
+      - name: Run offline tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Stage DKMS tree and verify kernel module compilation
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          rm -rf build dist
+          mkdir -p build/scripts dist
+          make dkms-stage DKMS_STAGE_DIR=build/dkms VERSION="${VERSION}"
+          make -C build/dkms modules
+          make -C build/dkms clean
+          sed "s/@VERSION@/${VERSION}/g" packaging/nfpm/postinstall.sh.in > build/scripts/postinstall.sh
+          sed "s/@VERSION@/${VERSION}/g" packaging/nfpm/preremove.sh.in > build/scripts/preremove.sh
+          chmod 0755 build/scripts/postinstall.sh build/scripts/preremove.sh
+          tar -C build/dkms -czf "dist/ryzen-smu-dkms-src-${VERSION}.tar.gz" .
+
+      - name: Install nFPM
+        run: |
+          NFPM_VER="2.41.2"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_Linux_x86_64.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Build .deb and .rpm packages
+        env:
+          RYZEN_SMU_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          nfpm package --config packaging/nfpm/ryzen-smu-dkms.yaml --packager deb \
+            --target "dist/ryzen-smu-dkms_${RYZEN_SMU_VERSION}_all.deb"
+          nfpm package --config packaging/nfpm/ryzen-smu-dkms.yaml --packager rpm \
+            --target "dist/ryzen-smu-dkms-${RYZEN_SMU_VERSION}-1.noarch.rpm"
+          (
+            cd dist
+            sha256sum \
+              "ryzen-smu-dkms_${RYZEN_SMU_VERSION}_all.deb" \
+              "ryzen-smu-dkms-${RYZEN_SMU_VERSION}-1.noarch.rpm" \
+              "ryzen-smu-dkms-src-${RYZEN_SMU_VERSION}.tar.gz" \
+              > ryzen-smu-dkms.SHA256SUMS.txt
+          )
+          cat dist/ryzen-smu-dkms.SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          FILES=(
+            "dist/ryzen-smu-dkms_${VERSION}_all.deb"
+            "dist/ryzen-smu-dkms-${VERSION}-1.noarch.rpm"
+            "dist/ryzen-smu-dkms-src-${VERSION}.tar.gz"
+            "dist/ryzen-smu-dkms.SHA256SUMS.txt"
+          )
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${FILES[@]}" --clobber
+          else
+            gh release create "${TAG}" "${FILES[@]}" \
+              --title "ryzen_smu ${TAG}" \
+              --generate-notes
+          fi
