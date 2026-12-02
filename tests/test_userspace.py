@@ -65,11 +65,11 @@ class UserspaceTests(unittest.TestCase):
             line for line in (ROOT / "lib/libsmu.h").read_text().splitlines()
             if line.startswith("#define LIBSMU_SUPPORTED_DRIVER_VERSION")
         ))
-        for version in ("0.1.7\n", "0.2.0\n", "0.2.1\n"):
+        for version in ("0.1.7\n", "0.2.0\n", "0.2.2\n", "0.3.0\n"):
             with self.subTest(version=version):
                 self.lib_case("version", version)
-        self.lib_case("unsupported", "0.3.0\n")
-        self.lib_case("malformed", "0.2.1x\n")
+        self.lib_case("unsupported", "0.4.0\n")
+        self.lib_case("malformed", "0.3.0x\n")
 
     def test_partial_initialization_closes_descriptors(self):
         self.lib_case("incomplete", "0.1.7\n", omit=("hsmp_smu_cmd",))
