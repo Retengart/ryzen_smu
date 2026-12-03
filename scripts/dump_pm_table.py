@@ -1,6 +1,7 @@
 #!/bin/python3
 
 import os
+import stat
 import struct
 import subprocess
 import sys
@@ -51,18 +52,23 @@ def dump(prefix, codename, version, idx):
             raise OSError("the driver returned an empty PM table")
         target.parent.mkdir(exist_ok=True)
         print(f"Writing file: ./{target} ...")
-        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        # Stage next to the destination even when the capture name is a symlink.
+        destination = Path(os.path.realpath(target))
+        try:
+            previous = destination.stat()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None and not stat.S_ISREG(previous.st_mode):
+            destination.write_bytes(sample)
+            return
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
             staged = Path(tmp) / "sample"
             staged.write_bytes(sample)
-            try:
-                previous = target.stat()
-            except FileNotFoundError:
-                pass
-            else:
+            if previous is not None:
                 if os.geteuid() == 0:
                     os.chown(staged, previous.st_uid, previous.st_gid)
                 staged.chmod(previous.st_mode & 0o777)
-            staged.replace(target)
+            staged.replace(destination)
     except OSError as error:
         print(f"Failed to save {target}: {error}", file=sys.stderr)
         raise SystemExit(5) from error

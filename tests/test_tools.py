@@ -59,6 +59,34 @@ class ToolsTests(unittest.TestCase):
             finally:
                 os.chdir(previous_cwd)
 
+    def test_dump_preserves_links_and_streams_to_existing_pipes(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            dump_pm_table, "read_pm_snapshot", return_value=b"complete sample"
+        ):
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                root = Path("pm_dumps")
+                root.mkdir()
+                external = Path(tmp, "stored.bin")
+                external.write_bytes(b"old")
+                link = root / "idle_strix_point_00000042_0.bin"
+                link.symlink_to(external)
+                dump_pm_table.dump("idle", "Strix Point", 0x42, 0)
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(external.read_bytes(), b"complete sample")
+                external.unlink()
+                os.mkfifo(external)
+                reader = os.open(external, os.O_RDONLY | os.O_NONBLOCK)
+                try:
+                    dump_pm_table.dump("idle", "Strix Point", 0x42, 0)
+                    self.assertTrue(link.is_symlink() and external.is_fifo())
+                    self.assertEqual(os.read(reader, 100), b"complete sample")
+                finally:
+                    os.close(reader)
+            finally:
+                os.chdir(previous_cwd)
+
     def test_driver_model_and_firmware_formats(self):
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp, "codename")
