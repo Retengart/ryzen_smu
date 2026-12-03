@@ -1,10 +1,14 @@
 #!/bin/python3
 
 import os
-import sys
+import stat
 import struct
 import subprocess
+import sys
+import tempfile
+from pathlib import Path
 from time import sleep
+
 from pm_table import read_pm_snapshot
 from processor import read_codename
 
@@ -27,13 +31,6 @@ def pm_table_supported():
     return os.path.isfile(PM_PATH)
 
 
-def read_pm_table():
-    try:
-        return read_pm_snapshot(PM_PATH)
-    except OSError:
-        return False
-
-
 def read_file32(file):
     try:
         with open(file, "rb") as fp:
@@ -47,24 +44,34 @@ def read_file32(file):
 
 
 def dump(prefix, codename, version, idx):
-    BASEDIR = "./pm_dumps"
-
-    if os.path.exists(BASEDIR) == False:
-        os.mkdir(BASEDIR)
-
-    # [BASEDIR]/[prefix]_[codename]_[version]_[idx].bin
-    pathname = BASEDIR + "/{:s}_{:s}_{:08x}_{:d}.bin".format(
-        prefix, codename.replace(" ", "_").lower(), version, idx
-    )
-
+    model = codename.replace(" ", "_").lower()
+    target = Path("pm_dumps") / f"{prefix}_{model}_{version:08x}_{idx}.bin"
     try:
-        print("Writing file: {0} ...".format(pathname))
-        with open(pathname, "wb+") as fp:
-            fp.write(read_pm_table())
-            fp.close()
-    except:
-        print("Failed to write file: {0}".format(pathname))
-        exit(5)
+        sample = read_pm_snapshot(PM_PATH)
+        if not sample:
+            raise OSError("the driver returned an empty PM table")
+        target.parent.mkdir(exist_ok=True)
+        print(f"Writing file: ./{target} ...")
+        # Stage next to the destination even when the capture name is a symlink.
+        destination = Path(os.path.realpath(target))
+        try:
+            previous = destination.stat()
+        except FileNotFoundError:
+            previous = None
+        if previous is not None and not stat.S_ISREG(previous.st_mode):
+            destination.write_bytes(sample)
+            return
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            staged = Path(tmp) / "sample"
+            staged.write_bytes(sample)
+            if previous is not None:
+                if os.geteuid() == 0:
+                    os.chown(staged, previous.st_uid, previous.st_gid)
+                staged.chmod(previous.st_mode & 0o777)
+            staged.replace(destination)
+    except OSError as error:
+        print(f"Failed to save {target}: {error}", file=sys.stderr)
+        raise SystemExit(5) from error
 
 
 def findBenchPath():
