@@ -101,6 +101,8 @@ cd ryzen_smu
 sudo make dkms-install
 ```
 
+DKMS builds for different architectures can share a module destination for the same kernel release. If a same-version install is refused, check `dkms status` and inspect all copies of `ryzen_smu` in that kernel's module tree. DKMS can move other copies during replacement. To authorize this, rerun `make dkms-install` as root with `DKMS_REPLACE_ARCH` set to the architecture being replaced (for example, `i686`). The target checks the old build's DKMS status and verifies the requested build after installation.
+
 Proxmox users can download linux headers with the package `proxmox-default-headers` instead of `linux-headers-$(uname -r)`
 
 ### Arch Linux

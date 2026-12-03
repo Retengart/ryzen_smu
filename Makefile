@@ -75,6 +75,8 @@ endef
 dkms-arch:
 	@$(resolve_dkms_arch)
 
+# DKMS 2.x and 3.x format the module/version differently. Only a matching
+# installed copy (possibly with an archived original) qualifies for replacement.
 dkms-install:
 	@set -e; \
 	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)")"; \
@@ -83,13 +85,38 @@ dkms-install:
 		dkms add -m "$(MOD)" -v "$(VERSION)"; \
 	fi; \
 	arch="$$($(resolve_dkms_arch))"; \
-	status="$$(dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" -a "$$arch")"; \
+	target_status() { \
+		output="$$(LC_ALL=C dkms status -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" -a "$$1" 2>&1)" || { printf '%s\n' "$$output" >&2; return 1; }; \
+		printf '%s\n' "$$output"; \
+	}; \
+	reports_matching_install() { \
+		row=$${2%" (original_module exists)"}; row=$${row%" (Original modules exist)"}; \
+		case "$$row" in \
+			"$(MOD)/$(VERSION), $(TARGET), $$1: installed"|"$(MOD), $(VERSION), $(TARGET), $$1: installed") return 0 ;; \
+			*) return 1 ;; \
+		esac; \
+	}; \
+	status="$$(target_status "$$arch")"; \
+	if reports_matching_install "$$arch" "$$status"; then exit 0; fi; \
+	hint='For a same-version architecture change, inspect existing kernel modules before retrying with DKMS_REPLACE_ARCH=<old architecture>.'; \
+	old_arch="$(DKMS_REPLACE_ARCH)"; \
 	case "$$status" in \
-		*": installed"*) exit 0 ;; \
+		*": installed "*) if [ -z "$$old_arch" ]; then printf '%s\n' "$$status" "$$hint" >&2; exit 1; fi ;; \
 		*": built"*) ;; \
 		*) dkms build -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" -a "$$arch" ;; \
 	esac; \
-	dkms install -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" -a "$$arch"
+	set --; \
+	if [ -n "$$old_arch" ]; then \
+		previous="$$(target_status "$$old_arch")"; \
+		if [ "$$old_arch" = "$$arch" ] || ! reports_matching_install "$$old_arch" "$$previous"; then \
+			printf '%s\n' "Cannot verify $$old_arch as the installed architecture to replace for $(MOD)/$(VERSION) on $(TARGET)." "$$previous" >&2; exit 1; \
+		fi; \
+		case "$$status" in *": installed "*) dkms uninstall -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" -a "$$arch" ;; esac; \
+		set -- --force-version-override; \
+	fi; \
+	dkms install -m "$(MOD)" -v "$(VERSION)" -k "$(TARGET)" -a "$$arch" "$$@" || { rc=$$?; echo "$$hint" >&2; exit "$$rc"; }; \
+	status="$$(target_status "$$arch")"; \
+	if ! reports_matching_install "$$arch" "$$status"; then printf '%s\n' "Installation could not be verified for $(TARGET)/$$arch: $$status" "$$hint" >&2; exit 1; fi
 
 dkms-uninstall:
 	dkms remove ryzen_smu/$(VERSION) --all
