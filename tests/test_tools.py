@@ -25,6 +25,40 @@ spec.loader.exec_module(diagnostic)
 
 
 class ToolsTests(unittest.TestCase):
+    def test_dump_only_replaces_an_existing_capture_with_a_complete_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            previous_cwd = Path.cwd()
+            try:
+                os.chdir(tmp)
+                directory = Path("pm_dumps")
+                directory.mkdir()
+                target = directory / "idle_strix_point_00000042_0.bin"
+                target.write_bytes(b"previous sample")
+                target.chmod(0o640)
+                for response in (OSError(errno.EIO, "PM read failed"), b""):
+                    with self.subTest(response=response), patch.object(
+                        dump_pm_table, "read_pm_snapshot", side_effect=[response]
+                    ):
+                        with self.assertRaises(SystemExit) as stopped:
+                            dump_pm_table.dump("idle", "Strix Point", 0x42, 0)
+                        self.assertEqual(stopped.exception.code, 5)
+                        self.assertEqual(target.read_bytes(), b"previous sample")
+
+                with patch.object(dump_pm_table, "read_pm_snapshot", return_value=b"replacement"):
+                    with (
+                        patch("os.replace", side_effect=OSError(errno.ENOSPC, "disk full")),
+                        self.assertRaises(SystemExit) as stopped,
+                    ):
+                        dump_pm_table.dump("idle", "Strix Point", 0x42, 0)
+                    self.assertEqual(stopped.exception.code, 5)
+                    self.assertEqual(target.read_bytes(), b"previous sample")
+                    dump_pm_table.dump("idle", "Strix Point", 0x42, 0)
+                self.assertEqual(target.read_bytes(), b"replacement")
+                self.assertEqual(target.stat().st_mode & 0o777, 0o640)
+                self.assertEqual(list(directory.iterdir()), [target])
+            finally:
+                os.chdir(previous_cwd)
+
     def test_driver_model_and_firmware_formats(self):
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp, "codename")
