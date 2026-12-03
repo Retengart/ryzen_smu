@@ -2,8 +2,10 @@
 
 import errno
 import importlib.util
+import io
 import os
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -14,6 +16,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import dump_pm_table
+import monitor_cpu
 from processor import firmware_version, read_codename
 from transaction import transact
 
@@ -82,6 +85,35 @@ class ToolsTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 transact(0, 1, [0] * 6)
             ioctl.assert_called_once()
+
+    def test_python_monitor_displays_live_matisse_clocks_and_coupling(self):
+        for uclk, first_uclk, first_mclk, coupled in [
+            (800, 900, 900, "OFF"),
+            (1600, 900, 950, "ON"),
+        ]:
+            with self.subTest(uclk=uclk):
+                sample = bytearray(0x518)  # ryzen_smu's layout for 0x240903.
+                for offset, value in [
+                    (0, 65), (8, 60), (0x20, 90),  # nonzero PPT, TDC and EDC limits
+                    (0xC8, uclk), (0xCC, 1600),  # live clocks in MHz
+                    (0x128, first_uclk), (0x138, first_mclk),  # frequency tables
+                ]:
+                    struct.pack_into("<f", sample, offset, value)
+                with (
+                    patch.object(monitor_cpu, "read_codename", return_value="Matisse"),
+                    patch.object(monitor_cpu, "getCCDCount", return_value=1),
+                    patch.object(monitor_cpu, "getCoreCount", return_value=1),
+                    patch.object(monitor_cpu, "getCpuModel", return_value="fixture"),
+                    patch.object(monitor_cpu, "read_pm_table", return_value=sample),
+                    patch.object(monitor_cpu, "sleep", side_effect=KeyboardInterrupt),
+                    patch("sys.stdout", new_callable=io.StringIO) as output,
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    monitor_cpu.parse_pm_table()
+                text = output.getvalue()
+                self.assertRegex(text, rf"(?m)^UCLK:\s+{uclk} MHz$")
+                self.assertRegex(text, r"(?m)^MCLK:\s+1600 MHz$")
+                self.assertIn(f"Coupled Mode: {coupled}\n", text)
 
     def test_monitor_bounds_and_partial_sample_failure(self):
         # Feed the production display loop a synthetic topology and a single PM sample.
