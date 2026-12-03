@@ -18,7 +18,13 @@ if ! command -v dkms >/dev/null 2>&1; then
     echo "ryzen-smu-dkms: DKMS unavailable; skipping driver installation." >&2
     exit 0
 fi
-if dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
+ARCH="$(uname -m)"
+if [ -n "${1:-}" ] && [ "$1" != configure ]; then
+    # Ask the packaged Makefile for the RPM kernel's architecture when available.
+    rpm_arch="$(make -s --no-print-directory -C "/usr/src/ryzen_smu-$VER" dkms-arch TARGET="$KERNEL" 2>/dev/null)" || rpm_arch=
+    case "$rpm_arch" in ""|*[![:alnum:]_]*) ;; *) ARCH=$rpm_arch ;; esac
+fi
+if dkms status -m ryzen_smu -v "${VER}" -k "${KERNEL}" -a "$ARCH" 2>/dev/null | grep -Eq ': installed([[:space:]]|$)'; then
     reload=
     if [ -n "$running" ] && [ -r "$pending" ] && IFS= read -r saved < "$pending" && [ "$saved" = "$VER $running" ]; then
         reload=yes
@@ -29,8 +35,8 @@ else
         echo "ryzen-smu-dkms: could not register ryzen_smu/${VER}; skipping activation." >&2
         exit 0
     fi
-    if ! dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}" ||
-       ! dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" --force; then
+    if ! dkms build -m ryzen_smu -v "${VER}" -k "${KERNEL}" -a "$ARCH" ||
+       ! dkms install -m ryzen_smu -v "${VER}" -k "${KERNEL}" -a "$ARCH" --force; then
         echo "ryzen-smu-dkms: DKMS build or install failed for ${KERNEL}; skipping activation. Check kernel headers and dkms status." >&2
         exit 0
     fi
